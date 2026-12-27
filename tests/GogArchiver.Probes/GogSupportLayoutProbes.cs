@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using GameArchiver.Core;
 using GogArchiver.Core;
 using GogArchiver.Core.Download;
 using GogArchiver.Core.Library;
@@ -14,26 +15,27 @@ public static class GogSupportLayoutProbes
     public static async Task RunAsync()
     {
         await CheckDirectScriptSemanticsAsync();
-        await CheckDepotEndToEndAsync();
+        await CheckDosboxWildcardAndRefreshAsync();
+        await CheckNestedAppSupportLayoutAndRefreshAsync();
+        await CheckUnaffectedWindowsBackupAsync();
         if (!OperatingSystem.IsWindows())
             await CheckInnoExtractorLayoutsAsync();
     }
 
     private static async Task CheckDirectScriptSemanticsAsync()
     {
-        Probe.Group("GOG supportData script semantics and fallback");
+        Probe.Group("GOG install script actions (supportData, savePath, wildcards) and safe fallback");
         var root = Probe.ScratchDirectory();
         try
         {
-            // Case 1: Language-specific supportData under {supportDir}/app must NOT trigger
-            // a blind fallback merge of sibling language folders.
-            var staging = Path.Combine(root, "lang-stage");
-            var support = Path.Combine(staging, "gog-support", "42");
-            Directory.CreateDirectory(Path.Combine(support, "app", "en"));
-            Directory.CreateDirectory(Path.Combine(support, "app", "de"));
-            File.WriteAllText(Path.Combine(support, "app", "en", "game.cfg"), "LANG=EN");
-            File.WriteAllText(Path.Combine(support, "app", "de", "game.cfg"), "LANG=DE");
-            File.WriteAllText(Path.Combine(staging, "goggame-42.script"), """
+            // 1. Language-specific supportData under {supportDir}/app does not leak sibling language dirs.
+            var langStage = Path.Combine(root, "lang-stage");
+            var langSupport = Path.Combine(langStage, "gog-support", "42");
+            Directory.CreateDirectory(Path.Combine(langSupport, "app", "en"));
+            Directory.CreateDirectory(Path.Combine(langSupport, "app", "de"));
+            File.WriteAllText(Path.Combine(langSupport, "app", "en", "game.cfg"), "LANG=EN");
+            File.WriteAllText(Path.Combine(langSupport, "app", "de", "game.cfg"), "LANG=DE");
+            File.WriteAllText(Path.Combine(langStage, "goggame-42.script"), """
                 {
                   "productId": "42",
                   "actions": [
@@ -67,21 +69,150 @@ public static class GogSupportLayoutProbes
                 }
                 """);
 
-            await GogSupportLayout.ApplyDepotSupportAsync(staging, "en", "42", default);
+            await GogSupportLayout.ApplyDepotSupportAsync(langStage, "en", "42", default);
             Probe.Check("script selects only the requested language config",
-                File.Exists(Path.Combine(staging, "game.cfg"))
-                && File.ReadAllText(Path.Combine(staging, "game.cfg")) == "LANG=EN");
+                File.Exists(Path.Combine(langStage, "game.cfg"))
+                && File.ReadAllText(Path.Combine(langStage, "game.cfg")) == "LANG=EN");
             Probe.Check("script-governed {supportDir}/app does not leak language subdirectories",
-                !Directory.Exists(Path.Combine(staging, "en"))
-                && !Directory.Exists(Path.Combine(staging, "de")));
+                !Directory.Exists(Path.Combine(langStage, "en"))
+                && !Directory.Exists(Path.Combine(langStage, "de")));
 
-            // Case 2: Registry-only script does not block fallback promotion of {supportDir}/app.
+            // 2. Wildcard patterns (*.conf, save/*), savePath, and script-governed save targets.
+            var wildStage = Path.Combine(root, "wild-stage");
+            var wildSupport = Path.Combine(wildStage, "gog-support", "55");
+            Directory.CreateDirectory(Path.Combine(wildStage, "DATA"));
+            Directory.CreateDirectory(Path.Combine(wildSupport, "app"));
+            Directory.CreateDirectory(Path.Combine(wildSupport, "save", "data"));
+            File.WriteAllText(Path.Combine(wildSupport, "app", "dosbox.conf"), "CONF");
+            File.WriteAllText(Path.Combine(wildSupport, "app", "notes.txt"), "SKIP");
+            File.WriteAllText(Path.Combine(wildSupport, "save", "init.gam"), "INIT");
+            File.WriteAllText(Path.Combine(wildSupport, "save", "data", "text.dat"), "TEXT");
+            File.WriteAllText(Path.Combine(wildStage, "goggame-55.script"), """
+                {
+                  "productId": "55",
+                  "actions": [
+                    {
+                      "name": "Create cloud_saves",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "savePath",
+                        "arguments": {
+                          "savePath": "{app}/cloud_saves",
+                          "type": "folder"
+                        }
+                      }
+                    },
+                    {
+                      "name": "Ignore non-app savePath",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "savePath",
+                        "arguments": {
+                          "savePath": "{userdocs}/MyGame",
+                          "type": "folder"
+                        }
+                      }
+                    },
+                    {
+                      "name": "Ignore traversal savePath",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "savePath",
+                        "arguments": {
+                          "savePath": "{app}/../escaped_saves",
+                          "type": "folder"
+                        }
+                      }
+                    },
+                    {
+                      "name": "Copy only conf files",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "supportData",
+                        "arguments": {
+                          "source": "{supportDir}/app/*.conf",
+                          "target": "{app}",
+                          "type": "file",
+                          "overwrite": false
+                        }
+                      }
+                    },
+                    {
+                      "name": "Copy save into cloud_saves overlay",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "supportData",
+                        "arguments": {
+                          "source": "{supportDir}/save/*",
+                          "target": "{app}/cloud_saves",
+                          "type": "folder",
+                          "overwrite": false
+                        }
+                      }
+                    }
+                  ]
+                }
+                """);
+
+            await GogSupportLayout.ApplyDepotSupportAsync(wildStage, "en", "55", default);
+            Probe.Check("savePath creates {app}/cloud_saves and refuses traversal",
+                Directory.Exists(Path.Combine(wildStage, "cloud_saves"))
+                && !Directory.Exists(Path.Combine(root, "escaped_saves")));
+            Probe.Check("wildcard *.conf copies matching files without non-matching siblings",
+                File.Exists(Path.Combine(wildStage, "dosbox.conf"))
+                && !File.Exists(Path.Combine(wildStage, "notes.txt")));
+            Probe.Check("wildcard {supportDir}/save/* copies files and subdirectories to script target only",
+                File.ReadAllText(Path.Combine(wildStage, "cloud_saves", "init.gam")) == "INIT"
+                && File.ReadAllText(Path.Combine(wildStage, "cloud_saves", "data", "text.dat")) == "TEXT"
+                && !File.Exists(Path.Combine(wildStage, "init.gam")));
+
+            // 3. Script-governed {supportDir}/save targeting {userdocs} must NOT fall back into {app}.
+            var userDocsStage = Path.Combine(root, "userdocs-stage");
+            var userDocsSupport = Path.Combine(userDocsStage, "gog-support", "66");
+            Directory.CreateDirectory(Path.Combine(userDocsSupport, "save"));
+            File.WriteAllText(Path.Combine(userDocsSupport, "save", "profile.sav"), "USERDOCS");
+            File.WriteAllText(Path.Combine(userDocsStage, "goggame-66.script"), """
+                {
+                  "productId": "66",
+                  "actions": [
+                    {
+                      "name": "Copy save to Documents",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "supportData",
+                        "arguments": {
+                          "source": "{supportDir}/save",
+                          "target": "{userdocs}/MyGame",
+                          "type": "folder",
+                          "overwrite": false
+                        }
+                      }
+                    }
+                  ]
+                }
+                """);
+
+            await GogSupportLayout.ApplyDepotSupportAsync(userDocsStage, "en", "66", default);
+            Probe.Check("script-governed {supportDir}/save targeting {userdocs} does not invent an {app} copy",
+                !File.Exists(Path.Combine(userDocsStage, "profile.sav")));
+
+            // 4. Missing/registry-only script safely promotes only ungoverned {supportDir}/app
+            //    into {app} without inventing destinations for save/appdata/userdocs/loose files.
             var fallbackStage = Path.Combine(root, "fallback-stage");
             var fallbackSupport = Path.Combine(fallbackStage, "gog-support", "77");
-            Directory.CreateDirectory(Path.Combine(fallbackSupport, "app"));
+            Directory.CreateDirectory(Path.Combine(fallbackStage, "DATA"));
+            Directory.CreateDirectory(Path.Combine(fallbackSupport, "app", "data"));
+            Directory.CreateDirectory(Path.Combine(fallbackSupport, "save"));
+            Directory.CreateDirectory(Path.Combine(fallbackSupport, "appdata"));
+            Directory.CreateDirectory(Path.Combine(fallbackSupport, "userdocs"));
             File.WriteAllText(Path.Combine(fallbackStage, "existing.cfg"), "KEEP");
             File.WriteAllText(Path.Combine(fallbackSupport, "app", "existing.cfg"), "CLOBBER");
             File.WriteAllText(Path.Combine(fallbackSupport, "app", "dosbox.conf"), "mount d .");
+            File.WriteAllText(Path.Combine(fallbackSupport, "app", "data", "text.dat"), "TEXT");
+            File.WriteAllText(Path.Combine(fallbackSupport, "save", "slot1.sav"), "UNDIRECTED_SAVE");
+            File.WriteAllText(Path.Combine(fallbackSupport, "appdata", "config.ini"), "APPDATA");
+            File.WriteAllText(Path.Combine(fallbackSupport, "userdocs", "regions.dat"), "USERDOCS");
+            File.WriteAllText(Path.Combine(fallbackSupport, "readme.txt"), "LOOSE");
             File.WriteAllText(Path.Combine(fallbackStage, "goggame-77.script"), """
                 {
                   "productId": "77",
@@ -96,11 +227,16 @@ public static class GogSupportLayoutProbes
                 """);
 
             await GogSupportLayout.ApplyDepotSupportAsync(fallbackStage, "en", "77", default);
-            Probe.Check("ungoverned {supportDir}/app promotes missing config files to game root",
-                File.Exists(Path.Combine(fallbackStage, "dosbox.conf"))
-                && File.ReadAllText(Path.Combine(fallbackStage, "dosbox.conf")) == "mount d .");
-            Probe.Check("ungoverned {supportDir}/app fallback does not overwrite existing game files",
-                File.ReadAllText(Path.Combine(fallbackStage, "existing.cfg")) == "KEEP");
+            Probe.Check("ungoverned fallback promotes {supportDir}/app without clobbering existing files",
+                File.ReadAllText(Path.Combine(fallbackStage, "dosbox.conf")) == "mount d ."
+                && File.ReadAllText(Path.Combine(fallbackStage, "DATA", "text.dat")) == "TEXT"
+                && !Directory.Exists(Path.Combine(fallbackStage, "data"))
+                && File.ReadAllText(Path.Combine(fallbackStage, "existing.cfg")) == "KEEP");
+            Probe.Check("fallback never invents {app} destinations for save, appdata, userdocs, or loose files",
+                !File.Exists(Path.Combine(fallbackStage, "slot1.sav"))
+                && !File.Exists(Path.Combine(fallbackStage, "config.ini"))
+                && !File.Exists(Path.Combine(fallbackStage, "regions.dat"))
+                && !File.Exists(Path.Combine(fallbackStage, "readme.txt")));
         }
         finally
         {
@@ -108,13 +244,13 @@ public static class GogSupportLayoutProbes
         }
     }
 
-    private static async Task CheckDepotEndToEndAsync()
+    private static async Task CheckDosboxWildcardAndRefreshAsync()
     {
-        Probe.Group("Galaxy depot supportData materializes cfg files into portable archive root");
+        Probe.Group("Galaxy depot DOSBox layout (wildcard save/*, savePath) and automatic refresh of stale archives");
         var root = Probe.ScratchDirectory();
         try
         {
-            using var fixture = new SupportDepotFixture();
+            using var fixture = new DosboxSupportDepotFixture();
             using var http = new HttpClient(fixture);
             var downloader = new GameDownloader(new(http), new(http, http, new(0)), http);
             var game = new LibraryEntry
@@ -142,7 +278,7 @@ public static class GogSupportLayoutProbes
             };
 
             var result = await downloader.RunAsync(game, options);
-            Probe.Check("depot download with supportData script completes and verifies",
+            Probe.Check("depot download with wildcard supportData and savePath completes and verifies",
                 result.Outcome == DownloadOutcome.Completed && result.ArchivePath is not null);
             Probe.Check("path traversal target in script never writes outside staging",
                 !File.Exists(Path.Combine(options.StagingDirectory, "escape.cfg"))
@@ -150,14 +286,19 @@ public static class GogSupportLayoutProbes
 
             using (var zip = ZipFile.OpenRead(result.ArchivePath!))
             {
-                Probe.Check("KEEPER.CFG lands directly at the archive root (matching case-insensitively on Linux)",
-                    ReadEntry(zip, "KEEPER.CFG") == "INSTALL_PATH=d:\\keeper\\");
+                Probe.Check("KEEPER.cfg lands directly at the archive root via wildcard {supportDir}/save/*",
+                    ReadEntry(zip, "KEEPER.cfg") == "INSTALL_PATH=d:\\keeper\\");
+                Probe.Check("save/data and save/sound merge case-insensitively into existing DATA/ and SOUND/",
+                    ReadEntry(zip, "DATA/TEXT.DAT") == "TEXT_DATA"
+                    && ReadEntry(zip, "SOUND/DIG.INI") == "SOUND_CFG"
+                    && zip.Entries.All(e => !e.FullName.StartsWith("data/", StringComparison.Ordinal))
+                    && zip.Entries.All(e => !e.FullName.StartsWith("sound/", StringComparison.Ordinal)));
                 Probe.Check("dosboxDK.conf from {supportDir}/app lands directly at the archive root",
                     ReadEntry(zip, "dosboxDK.conf") == "imgmount d game.inst -t iso");
+                Probe.Check("savePath action creates {app}/cloud_saves/ directory in the archive",
+                    zip.GetEntry("cloud_saves/") is not null);
                 Probe.Check("language-scoped supportData picks the English config",
                     ReadEntry(zip, "lang.cfg") == "LANGUAGE=ENG");
-                Probe.Check("folder supportData without source creates empty target directory",
-                    zip.GetEntry("cloud_saves/") is not null);
                 Probe.Check("overwrite=false preserves existing base game file",
                     ReadEntry(zip, "KEEPER.EXE") == "REAL_EXE");
                 Probe.Check("overwrite=true replaces existing file without case duplicates",
@@ -167,24 +308,163 @@ public static class GogSupportLayoutProbes
                     zip.GetEntry("config.ini") is null);
                 Probe.Check("non-{app} support files remain preserved under gog-support",
                     ReadEntry(zip, "gog-support/1207658934/appdata/config.ini") == "[UserAppData]");
-                Probe.Check("start.bat is still generated alongside materialized configs",
+                Probe.Check("start.bat is generated alongside materialized configs",
                     zip.GetEntry("start.bat") is not null);
             }
 
-            Probe.Check("completed archive is recognized on a subsequent run",
-                (await downloader.RunAsync(game, options)).Outcome == DownloadOutcome.AlreadyDone);
+            // Simulate an existing pre-fix backup (ContentRevision = 2, ZIP built without materialized
+            // root support files). A normal download (NO --force) must detect it as needing refresh,
+            // rebuild it while reusing unchanged entries via ArchiveCache, and commit ContentRevision 3.
+            var gameDirectory = Path.Combine(root, game.DirectoryName);
+            var preFixArchive = Path.Combine(gameDirectory, "pre-fix.zip");
+            BuildPreFixZip(result.ArchivePath!, preFixArchive, excludeRootSupport: true);
+            File.Delete(result.ArchivePath!);
+            var stale = (await BackupManifest.LoadAsync(gameDirectory))!;
+            stale.Platforms[GamePlatform.Windows] = stale.Platforms[GamePlatform.Windows] with
+            {
+                ContentRevision = 2,
+                ArchiveName = "pre-fix.zip",
+                ArchiveSize = new FileInfo(preFixArchive).Length,
+            };
+            await stale.SaveAsync(gameDirectory);
+
+            var commonBefore = (await ArchiveMetadata.LoadAsync(gameDirectory))!;
+            Probe.Check("pre-fix revision-2 Windows backup with gog-support/ requires refresh in both GOG and unified metadata",
+                stale.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows)
+                && commonBefore.Platforms[GameOs.Windows].NeedsRefresh);
 
             var transfersBefore = fixture.ChunkTransfers;
-            var rebuilt = await downloader.RunAsync(game, options with { Force = true, Reuse = true });
-            Probe.Check("rebuilding with ArchiveCache reuse keeps materialized root configs intact",
-                rebuilt.Outcome == DownloadOutcome.Completed
-                && fixture.ChunkTransfers < transfersBefore + fixture.TotalChunks);
-            using (var zip = ZipFile.OpenRead(rebuilt.ArchivePath!))
+            var refreshed = await downloader.RunAsync(game, options with { Force = false, Reuse = true });
+            Probe.Check("normal download (without --force) rebuilds the stale archive and reuses cached depot chunks",
+                refreshed.Outcome == DownloadOutcome.Completed
+                && fixture.ChunkTransfers == transfersBefore);
+
+            var updated = (await BackupManifest.LoadAsync(gameDirectory))!;
+            var commonAfter = (await ArchiveMetadata.LoadAsync(gameDirectory))!;
+            Probe.Check("rebuilt archive records ContentRevision 3 and clears NeedsRefresh",
+                updated.Platforms[GamePlatform.Windows].ContentRevision == PlatformBackup.CurrentContentRevision
+                && !updated.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows)
+                && !commonAfter.Platforms[GameOs.Windows].NeedsRefresh);
+
+            using (var zip = ZipFile.OpenRead(refreshed.ArchivePath!))
             {
-                Probe.Check("reused archive still has KEEPER.CFG and dosboxDK.conf at root",
-                    ReadEntry(zip, "KEEPER.CFG") == "INSTALL_PATH=d:\\keeper\\"
-                    && ReadEntry(zip, "dosboxDK.conf") == "imgmount d game.inst -t iso");
+                Probe.Check("rebuilt archive now has KEEPER.cfg, DATA/TEXT.DAT, SOUND/DIG.INI, dosboxDK.conf, and cloud_saves/",
+                    ReadEntry(zip, "KEEPER.cfg") == "INSTALL_PATH=d:\\keeper\\"
+                    && ReadEntry(zip, "DATA/TEXT.DAT") == "TEXT_DATA"
+                    && ReadEntry(zip, "SOUND/DIG.INI") == "SOUND_CFG"
+                    && ReadEntry(zip, "dosboxDK.conf") == "imgmount d game.inst -t iso"
+                    && zip.GetEntry("cloud_saves/") is not null);
             }
+
+            Probe.Check("subsequent normal download skips the refreshed archive as AlreadyDone",
+                (await downloader.RunAsync(game, options)).Outcome == DownloadOutcome.AlreadyDone);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task CheckNestedAppSupportLayoutAndRefreshAsync()
+    {
+        Probe.Group("Galaxy depot nested support/app layout without script and automatic refresh");
+        var root = Probe.ScratchDirectory();
+        try
+        {
+            using var fixture = new NestedAppSupportDepotFixture();
+            using var http = new HttpClient(fixture);
+            var downloader = new GameDownloader(new(http), new(http, http, new(0)), http);
+            var game = new LibraryEntry
+            {
+                Id = 1207664593,
+                Slug = "city_builder",
+                Title = "City Builder",
+                Platforms = new()
+                {
+                    [GamePlatform.Windows] = new()
+                    {
+                        Depot = new("build-sc", 2, "1.1", "https://fixture.invalid/repository"),
+                        Dlcs = [],
+                    },
+                },
+            };
+            var options = new DownloadOptions
+            {
+                OutputRoot = root,
+                StagingRoot = Path.Combine(root, "staging"),
+                Platform = GamePlatform.Windows,
+                Language = "en",
+                WriteLauncher = false,
+                MaxCompressionThreads = 2,
+            };
+
+            var first = await downloader.RunAsync(game, options);
+            Probe.Check("scriptless depot with nested support/app completes",
+                first.Outcome == DownloadOutcome.Completed && first.ArchivePath is not null);
+            using (var zip = ZipFile.OpenRead(first.ArchivePath!))
+            {
+                Probe.Check("nested {supportDir}/app files materialize to matching root and subfolder paths",
+                    ReadEntry(zip, "Graphics Rules.sgr") == "RULES"
+                    && ReadEntry(zip, "Apps/Game.ini") == "INI_DATA");
+                Probe.Check("{supportDir}/userdocs stays only under gog-support without polluting {app}",
+                    zip.GetEntry("Regions/map.dat") is null
+                    && ReadEntry(zip, "gog-support/1207664593/userdocs/Regions/map.dat") == "MAP");
+            }
+
+            // Downgrade ContentRevision to 1 and verify normal download refreshes it via ArchiveCache.
+            var gameDirectory = Path.Combine(root, game.DirectoryName);
+            var manifest = (await BackupManifest.LoadAsync(gameDirectory))!;
+            manifest.Platforms[GamePlatform.Windows] = manifest.Platforms[GamePlatform.Windows] with { ContentRevision = 1 };
+            await manifest.SaveAsync(gameDirectory);
+
+            var transfersBefore = fixture.ChunkTransfers;
+            var rebuilt = await downloader.RunAsync(game, options with { Force = false, Reuse = true });
+            Probe.Check("normal download refreshes revision-1 support backup reusing cached chunks",
+                rebuilt.Outcome == DownloadOutcome.Completed
+                && fixture.ChunkTransfers == transfersBefore);
+            Probe.Check("next normal download returns AlreadyDone",
+                (await downloader.RunAsync(game, options)).Outcome == DownloadOutcome.AlreadyDone);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task CheckUnaffectedWindowsBackupAsync()
+    {
+        Probe.Group("Unaffected Windows backups without support files stay current");
+        var root = Probe.ScratchDirectory();
+        try
+        {
+            var gameDir = Path.Combine(root, "plain_game");
+            Directory.CreateDirectory(gameDir);
+            File.WriteAllText(Path.Combine(gameDir, "plain.zip"), "x");
+            await new BackupManifest
+            {
+                GameId = 9001,
+                Slug = "plain_game",
+                Title = "Plain Game",
+                Platforms = new()
+                {
+                    [GamePlatform.Windows] = new()
+                    {
+                        ContentRevision = 2,
+                        BuildId = "b9001",
+                        Language = "en",
+                        ArchiveName = "plain.zip",
+                        ArchiveSize = 1,
+                        InstalledSize = 1,
+                        Files = new() { ["game.exe"] = new("abc", 1) },
+                    },
+                },
+            }.SaveAsync(gameDir);
+
+            var manifest = (await BackupManifest.LoadAsync(gameDir))!;
+            var common = (await ArchiveMetadata.LoadAsync(gameDir))!;
+            Probe.Check("revision-2 Windows depot without gog-support or script needs no rebuild",
+                !manifest.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows)
+                && !common.Platforms[GameOs.Windows].NeedsRefresh);
         }
         finally
         {
@@ -209,7 +489,7 @@ public static class GogSupportLayoutProbes
             // 1. Galaxy-format Inno Setup installer: game files at scratch root, icons/empty dirs
             //    in scratch/app, support files in scratch/__support, bookkeeping in __redist/commonappdata/tmp.
             await ScriptAsync(executable, """
-                mkdir -p "$6/Data" "$6/app/DATA/SAVEGAME" "$6/__support/app" "$6/__support/save" "$6/__support/appdata"
+                mkdir -p "$6/Data" "$6/app/DATA/SAVEGAME" "$6/__support/app" "$6/__support/save/data" "$6/__support/appdata"
                 mkdir -p "$6/__redist/ISI" "$6/commonappdata/GOG" "$6/tmp"
                 printf 'REAL_GAME' > "$6/KEEPER.EXE"
                 printf 'DATA_BYTES' > "$6/Data/levels.dat"
@@ -217,6 +497,7 @@ public static class GogSupportLayoutProbes
                 printf 'STALE_EXE' > "$6/app/KEEPER.EXE"
                 printf 'mount d game.inst' > "$6/__support/app/dosboxDK.conf"
                 printf 'INSTALL_PATH=d:\keeper\' > "$6/__support/save/keeper.cfg"
+                printf 'TEXT' > "$6/__support/save/data/TEXT.DAT"
                 printf '[User]' > "$6/__support/appdata/config.ini"
                 printf 'REDIST' > "$6/__redist/ISI/scriptinterpreter.exe"
                 printf 'UNINST' > "$6/commonappdata/GOG/uninstall.dll"
@@ -225,6 +506,17 @@ public static class GogSupportLayoutProbes
                 {
                   "productId": "1207658934",
                   "actions": [
+                    {
+                      "name": "Create cloud_saves",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "savePath",
+                        "arguments": {
+                          "savePath": "{app}/cloud_saves",
+                          "type": "folder"
+                        }
+                      }
+                    },
                     {
                       "name": "Copy app support",
                       "languages": ["*"],
@@ -239,14 +531,14 @@ public static class GogSupportLayoutProbes
                       }
                     },
                     {
-                      "name": "Copy KEEPER.CFG",
+                      "name": "Copy save wildcard",
                       "languages": ["en-US"],
                       "install": {
                         "action": "supportData",
                         "arguments": {
-                          "source": "{supportDir}/save/KEEPER.CFG",
-                          "target": "{app}/KEEPER.CFG",
-                          "type": "file",
+                          "source": "{supportDir}/save/*",
+                          "target": "{app}",
+                          "type": "folder",
                           "overwrite": false
                         }
                       }
@@ -278,10 +570,11 @@ public static class GogSupportLayoutProbes
                 File.Exists(Path.Combine(stage, "goggame-1207658934.ico"))
                 && Directory.Exists(Path.Combine(stage, "Data", "SAVEGAME"))
                 && !Directory.Exists(Path.Combine(stage, "DATA")));
-            Probe.Check("Galaxy-format Inno: supportData copies KEEPER.CFG and dosboxDK.conf directly to game root",
-                File.Exists(Path.Combine(stage, "KEEPER.CFG"))
-                && File.ReadAllText(Path.Combine(stage, "KEEPER.CFG")) == "INSTALL_PATH=d:\\keeper\\"
-                && File.ReadAllText(Path.Combine(stage, "dosboxDK.conf")) == "mount d game.inst");
+            Probe.Check("Galaxy-format Inno: supportData wildcard and savePath populate game root",
+                File.ReadAllText(Path.Combine(stage, "keeper.cfg")) == "INSTALL_PATH=d:\\keeper\\"
+                && File.ReadAllText(Path.Combine(stage, "Data", "TEXT.DAT")) == "TEXT"
+                && File.ReadAllText(Path.Combine(stage, "dosboxDK.conf")) == "mount d game.inst"
+                && Directory.Exists(Path.Combine(stage, "cloud_saves")));
             Probe.Check("Galaxy-format Inno: non-{app} targets and installer bookkeeping directories stay out of staging",
                 !File.Exists(Path.Combine(stage, "config.ini"))
                 && !Directory.Exists(Path.Combine(stage, "__support"))
@@ -289,18 +582,20 @@ public static class GogSupportLayoutProbes
                 && !Directory.Exists(Path.Combine(stage, "commonappdata"))
                 && !Directory.Exists(Path.Combine(stage, "tmp")));
 
-            // 2. Classic Inno Setup installer with scratch/app/__support/app/*.cfg (no script).
+            // 2. Classic Inno Setup installer with scratch/app/__support/app and undirected __support/save (no script).
             await ScriptAsync(executable, """
-                mkdir -p "$6/app/__support/app" "$6/app/__redist" "$6/commonappdata"
+                mkdir -p "$6/app/__support/app" "$6/app/__support/save" "$6/app/__redist" "$6/commonappdata"
                 printf 'GAME' > "$6/app/game.exe"
                 printf 'CD=D:' > "$6/app/__support/app/game.cfg"
+                printf 'SAVE0' > "$6/app/__support/save/init.gam"
                 printf 'VC' > "$6/app/__redist/vcredist.exe"
                 printf 'INFO' > "$6/commonappdata/unins.dat"
                 """);
             await InnoSetupExtractor.ExtractAsync("setup.exe", stage, scratch, default);
-            Probe.Check("Classic Inno (app/__support): cfg file is promoted to game root and __support/__redist are omitted",
+            Probe.Check("Classic Inno (app/__support): __support/app lands at game root while undirected save and bookkeeping are omitted",
                 File.ReadAllText(Path.Combine(stage, "game.exe")) == "GAME"
                 && File.ReadAllText(Path.Combine(stage, "game.cfg")) == "CD=D:"
+                && !File.Exists(Path.Combine(stage, "init.gam"))
                 && !Directory.Exists(Path.Combine(stage, "__support"))
                 && !Directory.Exists(Path.Combine(stage, "__redist"))
                 && !Directory.Exists(Path.Combine(stage, "commonappdata")));
@@ -338,6 +633,30 @@ public static class GogSupportLayoutProbes
         }
     }
 
+    private static void BuildPreFixZip(string sourceZip, string targetZip, bool excludeRootSupport)
+    {
+        using var input = ZipFile.OpenRead(sourceZip);
+        using var output = ZipFile.Open(targetZip, ZipArchiveMode.Create);
+        foreach (var entry in input.Entries)
+        {
+            if (excludeRootSupport && entry.FullName is "KEEPER.cfg" or "dosboxDK.conf" or "lang.cfg"
+                or "DATA/TEXT.DAT" or "SOUND/DIG.INI" or "cloud_saves/")
+                continue;
+            if (excludeRootSupport && entry.FullName.Equals("override.ini", StringComparison.OrdinalIgnoreCase))
+            {
+                var orig = output.CreateEntry("OVERRIDE.INI");
+                using var writer = new StreamWriter(orig.Open());
+                writer.Write("OLD_OVERRIDE");
+                continue;
+            }
+            var copy = output.CreateEntry(entry.FullName);
+            if (entry.FullName.EndsWith('/')) continue;
+            using var s = entry.Open();
+            using var d = copy.Open();
+            s.CopyTo(d);
+        }
+    }
+
     private static string? ReadEntry(ZipArchive zip, string path)
     {
         var entry = zip.GetEntry(path);
@@ -353,17 +672,27 @@ public static class GogSupportLayoutProbes
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
-    private sealed class SupportDepotFixture : HttpMessageHandler
+    private sealed class DosboxSupportDepotFixture : HttpMessageHandler
     {
         private readonly Dictionary<string, byte[]> _chunks = new(StringComparer.OrdinalIgnoreCase);
 
         public int ChunkTransfers { get; private set; }
-        public int TotalChunks => _chunks.Count;
 
         private const string ScriptJson = """
             {
               "productId": "1207658934",
               "actions": [
+                {
+                  "name": "Create cloud saves dir",
+                  "languages": ["*"],
+                  "install": {
+                    "action": "savePath",
+                    "arguments": {
+                      "savePath": "{app}/cloud_saves",
+                      "type": "folder"
+                    }
+                  }
+                },
                 {
                   "name": "Copy DOSBox conf",
                   "languages": ["*"],
@@ -378,14 +707,14 @@ public static class GogSupportLayoutProbes
                   }
                 },
                 {
-                  "name": "Copy KEEPER.CFG",
+                  "name": "Copy save wildcard",
                   "languages": ["*"],
                   "install": {
                     "action": "supportData",
                     "arguments": {
-                      "source": "{supportDir}/save/KEEPER.CFG",
-                      "target": "{app}/KEEPER.CFG",
-                      "type": "file",
+                      "source": "{supportDir}/save/*",
+                      "target": "{app}",
+                      "type": "folder",
                       "overwrite": false
                     }
                   }
@@ -417,23 +746,12 @@ public static class GogSupportLayoutProbes
                   }
                 },
                 {
-                  "name": "Create saves dir",
-                  "languages": ["*"],
-                  "install": {
-                    "action": "supportData",
-                    "arguments": {
-                      "target": "{app}/cloud_saves",
-                      "type": "folder"
-                    }
-                  }
-                },
-                {
                   "name": "No-clobber exe",
                   "languages": ["*"],
                   "install": {
                     "action": "supportData",
                     "arguments": {
-                      "source": "{supportDir}/save/fake.exe",
+                      "source": "{supportDir}/override/fake.exe",
                       "target": "{app}/KEEPER.EXE",
                       "type": "file",
                       "overwrite": false
@@ -446,7 +764,7 @@ public static class GogSupportLayoutProbes
                   "install": {
                     "action": "supportData",
                     "arguments": {
-                      "source": "{supportDir}/save/override.ini",
+                      "source": "{supportDir}/override/override.ini",
                       "target": "{app}/override.ini",
                       "type": "file",
                       "overwrite": true
@@ -472,7 +790,7 @@ public static class GogSupportLayoutProbes
                   "install": {
                     "action": "supportData",
                     "arguments": {
-                      "source": "{supportDir}/save/keeper.cfg",
+                      "source": "{supportDir}/save/KEEPER.cfg",
                       "target": "{app}/../escape.cfg",
                       "type": "file",
                       "overwrite": true
@@ -520,6 +838,8 @@ public static class GogSupportLayoutProbes
                         items = new object[]
                         {
                             FileItem("KEEPER.EXE", "REAL_EXE", support: false),
+                            FileItem("DATA/LEVELS.DAT", "LEVEL_DATA", support: false),
+                            FileItem("SOUND/SFX.DAT", "SFX_DATA", support: false),
                             FileItem("OVERRIDE.INI", "OLD_OVERRIDE", support: false),
                             FileItem("goggame-1207658934.info", InfoJson, support: false),
                             FileItem("goggame-1207658934.script", ScriptJson, support: false),
@@ -535,12 +855,120 @@ public static class GogSupportLayoutProbes
                         items = new object[]
                         {
                             FileItem("app/dosboxDK.conf", "imgmount d game.inst -t iso", support: true),
-                            FileItem("save/keeper.cfg", "INSTALL_PATH=d:\\keeper\\", support: true),
-                            FileItem("save/fake.exe", "CLOBBER_EXE", support: true),
-                            FileItem("save/override.ini", "NEW_OVERRIDE", support: true),
+                            FileItem("save/KEEPER.cfg", "INSTALL_PATH=d:\\keeper\\", support: true),
+                            FileItem("save/data/TEXT.DAT", "TEXT_DATA", support: true),
+                            FileItem("save/sound/DIG.INI", "SOUND_CFG", support: true),
+                            FileItem("override/fake.exe", "CLOBBER_EXE", support: true),
+                            FileItem("override/override.ini", "NEW_OVERRIDE", support: true),
                             FileItem("lang/en/lang.cfg", "LANGUAGE=ENG", support: true),
                             FileItem("lang/de/lang.cfg", "LANGUAGE=DEU", support: true),
                             FileItem("appdata/config.ini", "[UserAppData]", support: true),
+                        },
+                    },
+                }));
+
+            if (path.EndsWith("/secure_link"))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        urls = new[] { new { url_format = "https://fixture.invalid{path}", parameters = new { path = "/cdn" } } },
+                    }), Encoding.UTF8, "application/json"),
+                });
+
+            if (path.StartsWith("/cdn/"))
+            {
+                var hash = path.Split('/')[^1];
+                ChunkTransfers++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(_chunks[hash]),
+                });
+            }
+
+            throw new InvalidOperationException("Unexpected fixture request: " + path);
+        }
+
+        private object FileItem(string path, string content, bool support)
+        {
+            var raw = Encoding.UTF8.GetBytes(content);
+            var compressed = Zlib(raw);
+            var hash = Convert.ToHexStringLower(MD5.HashData(compressed));
+            var rawHash = Convert.ToHexStringLower(MD5.HashData(raw));
+            _chunks[hash] = compressed;
+            return new
+            {
+                type = "DepotFile",
+                path,
+                md5 = rawHash,
+                flags = support ? new[] { "support" } : Array.Empty<string>(),
+                chunks = new[] { new { compressedMd5 = hash, md5 = rawHash, size = raw.LongLength, compressedSize = compressed.LongLength } },
+            };
+        }
+
+        private static HttpResponseMessage ZlibJson(object value) => new(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(Zlib(JsonSerializer.SerializeToUtf8Bytes(value))),
+        };
+
+        private static byte[] Zlib(byte[] data)
+        {
+            using var output = new MemoryStream();
+            using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
+                zlib.Write(data);
+            return output.ToArray();
+        }
+    }
+
+    private sealed class NestedAppSupportDepotFixture : HttpMessageHandler
+    {
+        private readonly Dictionary<string, byte[]> _chunks = new(StringComparer.OrdinalIgnoreCase);
+
+        public int ChunkTransfers { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/user/data/games")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { owned = new[] { 1207664593 } }), Encoding.UTF8, "application/json"),
+                });
+
+            if (path == "/repository")
+                return Task.FromResult(ZlibJson(new
+                {
+                    baseProductId = "1207664593",
+                    products = new[] { new { productId = "1207664593", name = "City Builder" } },
+                    depots = new object[]
+                    {
+                        new { productId = "1207664593", languages = new[] { "*" }, manifest = "sc-base", size = 100L, compressedSize = 100L },
+                        new { productId = "1207664593", languages = new[] { "*" }, manifest = "sc-support", size = 100L, compressedSize = 100L },
+                    },
+                }));
+
+            if (path.EndsWith("sc-base"))
+                return Task.FromResult(ZlibJson(new
+                {
+                    depot = new
+                    {
+                        items = new object[]
+                        {
+                            FileItem("Apps/CityBuilder.exe", "EXE", support: false),
+                        },
+                    },
+                }));
+
+            if (path.EndsWith("sc-support"))
+                return Task.FromResult(ZlibJson(new
+                {
+                    depot = new
+                    {
+                        items = new object[]
+                        {
+                            FileItem("app/Graphics Rules.sgr", "RULES", support: true),
+                            FileItem("app/Apps/Game.ini", "INI_DATA", support: true),
+                            FileItem("userdocs/Regions/map.dat", "MAP", support: true),
                         },
                     },
                 }));

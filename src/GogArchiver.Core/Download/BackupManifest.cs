@@ -9,18 +9,21 @@ public sealed record BackedUpFile(string Md5, long Size);
 /// <summary>One platform of one game: one zip.</summary>
 public sealed record PlatformBackup
 {
-    public const int CurrentContentRevision = 2;
+    public const int CurrentContentRevision = 3;
 
     /// <summary>
     /// Revision 1 applies DLC file overrides and binds installer caches to their source.
     /// Revision 2 preserves Unix modes and reads the complete Linux ZIP64 file inventory.
-    /// Older DLC/Windows installer backups may contain wrong bytes despite valid ZIP checksums.
+    /// Revision 3 materializes GOG Windows support files and fixes Inno Setup extraction layout.
+    /// Older affected backups may contain wrong or misplaced files despite valid ZIP checksums.
     /// </summary>
     public int ContentRevision { get; init; }
 
     public bool RequiresContentRefresh(GamePlatform platform) => platform != GamePlatform.Windows && ContentRevision < 2
-        || ContentRevision < 1 && (Dlcs.Count > 0 || (platform == GamePlatform.Windows
-            && BuildId.StartsWith("installer-", StringComparison.Ordinal)));
+        || ContentRevision < 1 && Dlcs.Count > 0
+        || platform == GamePlatform.Windows && ContentRevision < 3
+            && (BuildId.StartsWith("installer-", StringComparison.Ordinal)
+                || Files.Keys.Any(GogSupportLayout.AffectsWindowsBackup));
 
     public bool HasArchive(string gameDirectory)
     {

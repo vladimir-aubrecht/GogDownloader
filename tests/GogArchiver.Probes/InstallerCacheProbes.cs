@@ -135,8 +135,10 @@ public static class InstallerCacheProbes
             manifest.Platforms[GamePlatform.Windows] = manifest.Platforms[GamePlatform.Windows] with { ContentRevision = 0 };
             Probe.Check("old Linux installers need the ZIP64 inventory and permissions refresh",
                 manifest.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Linux));
-            Probe.Check("revision-1 Windows installers do not need a Unix permissions rebuild",
-                !(manifest.Platforms[GamePlatform.Windows] with { ContentRevision = 1 }).RequiresContentRefresh(GamePlatform.Windows));
+            Probe.Check("revision-2 Windows installers need the revision-3 support layout refresh",
+                (manifest.Platforms[GamePlatform.Windows] with { ContentRevision = 2 }).RequiresContentRefresh(GamePlatform.Windows));
+            Probe.Check("revision-3 Windows installers do not need a rebuild",
+                !(manifest.Platforms[GamePlatform.Windows] with { ContentRevision = PlatformBackup.CurrentContentRevision }).RequiresContentRefresh(GamePlatform.Windows));
             await manifest.SaveAsync(directory);
             result = await downloader.RunAsync(game, options with { Clean = false });
             Probe.Check("an older installer backup is refreshed once without --force", result.Outcome == DownloadOutcome.Completed);

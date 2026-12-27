@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GameArchiver.Core;
@@ -6,15 +7,15 @@ using GogArchiver.Core.Content;
 namespace GogArchiver.Core.Download;
 
 /// <summary>
-/// Materializes GOG support files into the portable game root (`{app}`), following
-/// `goggame-*.script` `supportData` instructions and falling back to `{supportDir}/app` when no
-/// script governs it.
+/// Materializes GOG support files and `{app}` save directories into the portable game root
+/// (`{app}`), following `goggame-*.script` `supportData` and `savePath` instructions and falling
+/// back to ungoverned `{supportDir}/app` when no script directs it.
 ///
-/// Both GOG Windows sources separate runtime config and initial save files from the main game
+/// Both GOG Windows sources separate runtime config and initial writable files from the main game
 /// files: Galaxy depots tag them as `support` (staged under `gog-support/{productId}/`), and
 /// Inno Setup installers unpack them under `__support/`. Without applying `{app}`-targeted
-/// instructions, portable ZIPs leave required `.cfg`/`.conf`/`.ini` files in a subdirectory
-/// instead of the game folder.
+/// instructions, portable ZIPs leave required `.cfg`/`.conf`/`.ini` and initial save data in a
+/// subdirectory instead of the game folder.
 /// </summary>
 internal static class GogSupportLayout
 {
@@ -23,17 +24,33 @@ internal static class GogSupportLayout
     private const string AppPlaceholder = "{app}";
     private const string SupportDirPlaceholder = "{supportDir}";
     private const string SupportSubdirectory = "gog-support";
+    private const string AllSubdirsMarker = "*";
+    private static readonly string[] FallbackAppSubdirectories = ["app"];
 
     /// <summary>
-    /// Applies `goggame-*.script` `supportData` actions targeting `{app}` for a Galaxy depot
-    /// download. Source files stay under `gog-support/{productId}/` so non-`{app}` files
-    /// (such as `{userappdata}` configs) and `ArchiveCache` reuse remain intact.
+    /// True when a Windows Galaxy depot entry indicates the backup may contain GOG support files
+    /// or install scripts whose `{app}` layout requires content revision 3.
+    /// </summary>
+    internal static bool AffectsWindowsBackup(string relativePath)
+    {
+        var normalized = relativePath.Replace('\\', '/').TrimStart('/');
+        if (normalized.StartsWith(SupportSubdirectory + "/", StringComparison.OrdinalIgnoreCase))
+            return true;
+        var fileName = Path.GetFileName(normalized);
+        return fileName.StartsWith("goggame-", StringComparison.OrdinalIgnoreCase)
+            && fileName.EndsWith(".script", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Applies `goggame-*.script` `supportData` and `savePath` actions targeting `{app}` for a
+    /// Galaxy depot download. Source files stay under `gog-support/{productId}/` so non-`{app}`
+    /// files (such as `{userappdata}` / `{userdocs}` configs) and `ArchiveCache` reuse remain intact.
     /// </summary>
     internal static async Task ApplyDepotSupportAsync(
         string staging, string language, string? primaryProductId, CancellationToken ct)
     {
         var supportRoot = Path.Combine(staging, SupportSubdirectory);
-        var governedProducts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var governedByProduct = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var scriptPath in FindScripts(staging, primaryProductId))
         {
@@ -50,9 +67,10 @@ internal static class GogSupportLayout
                     supportDirectory = candidate;
             }
 
-            var governsApp = await ApplyScriptAsync(script, staging, supportDirectory, language, ct);
-            if (governsApp && productId is not null)
-                governedProducts.Add(productId);
+            var governed = productId is null
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                : GetOrCreateSet(governedByProduct, productId);
+            await ApplyScriptAsync(script, staging, supportDirectory, language, governed, ct);
         }
 
         if (!Directory.Exists(supportRoot) || IsReparsePoint(supportRoot)) return;
@@ -63,17 +81,14 @@ internal static class GogSupportLayout
             ct.ThrowIfCancellationRequested();
             if (IsReparsePoint(productDirectory)) continue;
             var productId = Path.GetFileName(productDirectory);
-            if (governedProducts.Contains(productId)) continue;
-
-            if (TryResolveExistingPath(productDirectory, ["app"], out var appSupport)
-                && Directory.Exists(appSupport) && !IsReparsePoint(appSupport))
-                await CopyDirectoryAsync(appSupport, staging, overwrite: false, ct);
+            governedByProduct.TryGetValue(productId, out var governed);
+            await ApplyFallbackSubdirectoriesAsync(productDirectory, staging, governed, ct);
         }
     }
 
     /// <summary>
-    /// Applies `goggame-*.script` `supportData` actions targeting `{app}` for an Inno Setup
-    /// extraction, reading `{supportDir}` from each extracted `__support` directory.
+    /// Applies `goggame-*.script` `supportData` and `savePath` actions targeting `{app}` for an
+    /// Inno Setup extraction, reading `{supportDir}` from each extracted `__support` directory.
     /// </summary>
     internal static async Task ApplyInnoSupportAsync(
         string staging, IReadOnlyList<string> supportDirectories, string language, CancellationToken ct)
@@ -82,6 +97,7 @@ internal static class GogSupportLayout
             .Where(d => Directory.Exists(d) && !IsReparsePoint(d))
             .ToList();
         var scripts = FindScripts(staging, primaryProductId: null);
+        var governed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (existingSupportDirs.Count == 0)
         {
@@ -90,12 +106,11 @@ internal static class GogSupportLayout
                 ct.ThrowIfCancellationRequested();
                 var script = await TryReadScriptAsync(scriptPath, ct);
                 if (script is not null)
-                    await ApplyScriptAsync(script, staging, supportDirectory: null, language, ct);
+                    await ApplyScriptAsync(script, staging, supportDirectory: null, language, governed, ct);
             }
             return;
         }
 
-        var governsApp = false;
         foreach (var supportDirectory in existingSupportDirs)
         {
             foreach (var scriptPath in scripts)
@@ -103,19 +118,14 @@ internal static class GogSupportLayout
                 ct.ThrowIfCancellationRequested();
                 var script = await TryReadScriptAsync(scriptPath, ct);
                 if (script is null) continue;
-                if (await ApplyScriptAsync(script, staging, supportDirectory, language, ct))
-                    governsApp = true;
+                await ApplyScriptAsync(script, staging, supportDirectory, language, governed, ct);
             }
         }
-
-        if (governsApp) return;
 
         foreach (var supportDirectory in existingSupportDirs)
         {
             ct.ThrowIfCancellationRequested();
-            if (TryResolveExistingPath(supportDirectory, ["app"], out var appSupport)
-                && Directory.Exists(appSupport) && !IsReparsePoint(appSupport))
-                await CopyDirectoryAsync(appSupport, staging, overwrite: false, ct);
+            await ApplyFallbackSubdirectoriesAsync(supportDirectory, staging, governed, ct);
         }
     }
 
@@ -134,6 +144,22 @@ internal static class GogSupportLayout
         if (!Directory.Exists(sourceDirectory) || IsReparsePoint(sourceDirectory)) return;
         Directory.CreateDirectory(staging);
         MergeDirectoryCore(sourceDirectory, staging, overwrite, skipTopLevelDirectory, isTopLevel: true, ct);
+    }
+
+    private static async Task ApplyFallbackSubdirectoriesAsync(
+        string supportDirectory, string staging, HashSet<string>? governed, CancellationToken ct)
+    {
+        if (governed?.Contains(AllSubdirsMarker) == true) return;
+
+        foreach (var subdir in FallbackAppSubdirectories)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (governed?.Contains(subdir) == true) continue;
+
+            if (TryResolveExistingPath(supportDirectory, [subdir], out var sourceDir)
+                && Directory.Exists(sourceDir) && !IsReparsePoint(sourceDir))
+                await CopyDirectoryAsync(sourceDir, staging, overwrite: false, ct);
+        }
     }
 
     private static void MergeDirectoryCore(
@@ -187,32 +213,55 @@ internal static class GogSupportLayout
         }
     }
 
-    private static async Task<bool> ApplyScriptAsync(
-        GogInstallScript script, string staging, string? supportDirectory, string language, CancellationToken ct)
+    private static async Task ApplyScriptAsync(
+        GogInstallScript script,
+        string staging,
+        string? supportDirectory,
+        string language,
+        HashSet<string> governedSubdirs,
+        CancellationToken ct)
     {
-        var governsApp = false;
-        if (script.Actions is null) return false;
+        if (script.Actions is null) return;
 
         foreach (var action in script.Actions)
         {
             ct.ThrowIfCancellationRequested();
             var install = action.Install;
-            if (install is null || !string.Equals(install.Action, "supportData", StringComparison.OrdinalIgnoreCase))
-                continue;
+            if (install is null || install.Arguments is null) continue;
 
             var args = install.Arguments;
-            if (args is null) continue;
+            if (string.Equals(install.Action, "savePath", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!MatchesLanguage(action.Languages, language)) continue;
+                var rawPath = FirstNonBlank(args.SavePath, args.Target, args.Path);
+                if (!string.IsNullOrWhiteSpace(rawPath)
+                    && !string.Equals(args.Type?.Trim(), "file", StringComparison.OrdinalIgnoreCase)
+                    && TryParsePlaceholder(rawPath, AppPlaceholder, out var saveSegments, out _)
+                    && saveSegments.Length > 0 && !saveSegments.Any(HasWildcard))
+                    EnsureDirectoryWithin(staging, saveSegments);
+                continue;
+            }
 
+            if (!string.Equals(install.Action, "supportData", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Record which {supportDir} subtrees the script governs across all languages and
+            // targets so fallback never duplicates or overrides script-directed support files.
             if (!string.IsNullOrWhiteSpace(args.Source)
-                && TryParsePlaceholder(args.Source, SupportDirPlaceholder, out var sourceCheck, out _)
-                && (sourceCheck.Length == 0 || sourceCheck[0].Equals("app", StringComparison.OrdinalIgnoreCase)))
-                governsApp = true;
+                && TryParsePlaceholder(args.Source, SupportDirPlaceholder, out var sourceCheck, out _))
+            {
+                if (sourceCheck.Length == 0 || HasWildcard(sourceCheck[0]))
+                    governedSubdirs.Add(AllSubdirsMarker);
+                else
+                    governedSubdirs.Add(sourceCheck[0]);
+            }
 
             if (!MatchesLanguage(action.Languages, language))
                 continue;
 
             if (string.IsNullOrWhiteSpace(args.Target)
-                || !TryParsePlaceholder(args.Target, AppPlaceholder, out var targetSegments, out var targetTrailingSlash))
+                || !TryParsePlaceholder(args.Target, AppPlaceholder, out var targetSegments, out var targetTrailingSlash)
+                || targetSegments.Any(HasWildcard))
                 continue;
 
             var overwrite = ReadBool(args.Overwrite);
@@ -225,7 +274,20 @@ internal static class GogSupportLayout
                 continue;
             }
 
-            if (!TryResolveSourcePath(args.Source, staging, supportDirectory, out var sourcePath))
+            if (!TryParseSourceSpec(args.Source, staging, supportDirectory, out var sourceRoot, out var sourceSegments))
+                continue;
+
+            if (sourceSegments.Length > 0 && HasWildcard(sourceSegments[^1]))
+            {
+                if (sourceSegments.Take(sourceSegments.Length - 1).Any(HasWildcard)) continue;
+                await ApplyWildcardCopyAsync(
+                    sourceRoot, sourceSegments[..^1], sourceSegments[^1],
+                    staging, targetSegments, type, overwrite, ct);
+                continue;
+            }
+
+            if (sourceSegments.Any(HasWildcard)
+                || !TryResolveExistingPath(sourceRoot, sourceSegments, out var sourcePath))
                 continue;
 
             var isFolder = string.Equals(type, "folder", StringComparison.OrdinalIgnoreCase)
@@ -249,22 +311,72 @@ internal static class GogSupportLayout
                 await CopyFileIntoTargetAsync(sourcePath, staging, fileSegments, overwrite, ct);
             }
         }
-
-        return governsApp;
     }
 
-    private static bool TryResolveSourcePath(
-        string rawSource, string staging, string? supportDirectory, out string resolved)
+    private static async Task ApplyWildcardCopyAsync(
+        string sourceRoot,
+        string[] parentSegments,
+        string pattern,
+        string staging,
+        string[] targetSegments,
+        string? type,
+        bool overwrite,
+        CancellationToken ct)
     {
-        resolved = "";
+        if (!TryResolveExistingPath(sourceRoot, parentSegments, out var sourceParent)
+            || !Directory.Exists(sourceParent) || IsReparsePoint(sourceParent))
+            return;
+
+        var targetDir = EnsureDirectoryWithin(staging, targetSegments);
+        if (targetDir is null) return;
+
+        var filesOnly = string.Equals(type, "file", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var entry in Directory.EnumerateFileSystemEntries(sourceParent)
+                     .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsReparsePoint(entry)) continue;
+
+            var name = Path.GetFileName(entry);
+            if (!FileSystemName.MatchesWin32Expression(pattern, name, ignoreCase: true)) continue;
+
+            if (Directory.Exists(entry))
+            {
+                if (filesOnly) continue;
+                var existing = FindExistingEntry(targetDir, name);
+                if (existing is not null && !Directory.Exists(existing)) continue;
+                var targetSubdir = existing ?? Path.Combine(targetDir, name);
+                if (existing is not null && IsReparsePoint(existing)) continue;
+                await CopyDirectoryAsync(entry, targetSubdir, overwrite, ct);
+            }
+            else if (File.Exists(entry))
+            {
+                await CopyFileToDirectoryAsync(entry, targetDir, name, overwrite, ct);
+            }
+        }
+    }
+
+    private static bool TryParseSourceSpec(
+        string rawSource, string staging, string? supportDirectory, out string root, out string[] segments)
+    {
+        root = "";
+        segments = [];
+
         if (TryParsePlaceholder(rawSource, SupportDirPlaceholder, out var supportSegments, out _))
         {
             if (supportDirectory is null) return false;
-            return TryResolveExistingPath(supportDirectory, supportSegments, out resolved);
+            root = supportDirectory;
+            segments = supportSegments;
+            return true;
         }
 
         if (TryParsePlaceholder(rawSource, AppPlaceholder, out var appSegments, out _))
-            return TryResolveExistingPath(staging, appSegments, out resolved);
+        {
+            root = staging;
+            segments = appSegments;
+            return true;
+        }
 
         return false;
     }
@@ -462,6 +574,18 @@ internal static class GogSupportLayout
         return true;
     }
 
+    private static bool HasWildcard(string segment) => segment.Contains('*') || segment.Contains('?');
+
+    private static string? FirstNonBlank(params string?[] candidates) =>
+        candidates.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+
+    private static HashSet<string> GetOrCreateSet(Dictionary<string, HashSet<string>> map, string key)
+    {
+        if (!map.TryGetValue(key, out var set))
+            map[key] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return set;
+    }
+
     private static List<string> FindScripts(string staging, string? primaryProductId)
     {
         if (!Directory.Exists(staging)) return [];
@@ -566,6 +690,8 @@ internal static class GogSupportLayout
     {
         [JsonPropertyName("source")] public string? Source { get; init; }
         [JsonPropertyName("target")] public string? Target { get; init; }
+        [JsonPropertyName("savePath")] public string? SavePath { get; init; }
+        [JsonPropertyName("path")] public string? Path { get; init; }
         [JsonPropertyName("type")] public string? Type { get; init; }
         [JsonPropertyName("overwrite")] public JsonElement? Overwrite { get; init; }
     }

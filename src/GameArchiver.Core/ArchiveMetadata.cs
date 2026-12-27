@@ -169,24 +169,39 @@ public sealed record ArchiveMetadata
             var oldContent = contentRevision < 1;
             var reportedDrm = v.TryGetProperty("Drm", out var drm) ? drm.Deserialize<DrmInfo>(ArchiveJson.Options) ?? DrmInfo.ForStore("gog") : DrmInfo.ForStore("gog");
             if (!reportedDrm.IsValid) throw new InvalidDataException($"Invalid DRM metadata in {path}");
+            var fileMap = v.TryGetProperty("Files", out var files) ? files.EnumerateObject().ToDictionary(f => f.Name,
+                f => new ArchivedFile(Text(f.Value, "Md5"), f.Value.GetProperty("Size").GetInt64(), "md5")) : [];
             metadata.Platforms[platform] = new()
             {
                 Version = new(build) { Name = Text(v, "VersionName"), Language = Text(v, "Language", "en"), Architecture = "",
                     BuildVariesByLanguage = build.StartsWith("installer-", StringComparison.Ordinal), Dlcs = dlcs,
-                    ContentRevision = platform == GameOs.Windows ? 1 : Math.Max(1, contentRevision) },
+                    ContentRevision = platform == GameOs.Windows ? 1 : Math.Clamp(contentRevision, 1, 2) },
                 ArchiveName = Text(v, "ArchiveName"), ArchiveSize = v.GetProperty("ArchiveSize").GetInt64(),
                 InstalledSize = v.GetProperty("InstalledSize").GetInt64(),
                 CompletedAt = v.TryGetProperty("CompletedAt", out var time) ? time.GetDateTimeOffset() : DateTimeOffset.MinValue,
                 ModifiedAt = v.TryGetProperty("ModifiedAt", out var modified) && modified.ValueKind != JsonValueKind.Null ? modified.GetDateTimeOffset() : null,
-                NeedsRefresh = platform != GameOs.Windows && contentRevision < 2 || oldContent && (dlcs.Count > 0 || platform == GameOs.Windows && build.StartsWith("installer-")),
+                NeedsRefresh = platform != GameOs.Windows && contentRevision < 2
+                    || oldContent && dlcs.Count > 0
+                    || platform == GameOs.Windows && contentRevision < 3
+                        && (build.StartsWith("installer-", StringComparison.Ordinal)
+                            || fileMap.Keys.Any(IsWindowsGogSupportLayoutFile)),
                 RuntimeRequirement = "drm-free", LaunchExecutable = Text(v, "LaunchExecutable"), LaunchParameters = Text(v, "LaunchParameters"),
                 Drm = reportedDrm,
                 SkippedDependencies = v.TryGetProperty("SkippedDependencies", out var skipped) ? skipped.EnumerateArray().Select(d => d.GetString()!).ToList() : [],
-                Files = v.TryGetProperty("Files", out var files) ? files.EnumerateObject().ToDictionary(f => f.Name,
-                    f => new ArchivedFile(Text(f.Value, "Md5"), f.Value.GetProperty("Size").GetInt64(), "md5")) : [],
+                Files = fileMap,
             };
         }
         return metadata;
+    }
+
+    private static bool IsWindowsGogSupportLayoutFile(string relativePath)
+    {
+        var normalized = relativePath.Replace('\\', '/').TrimStart('/');
+        if (normalized.StartsWith("gog-support/", StringComparison.OrdinalIgnoreCase))
+            return true;
+        var fileName = Path.GetFileName(normalized);
+        return fileName.StartsWith("goggame-", StringComparison.OrdinalIgnoreCase)
+            && fileName.EndsWith(".script", StringComparison.OrdinalIgnoreCase);
     }
 
     // Called through ArchiveLease while holding the same lock as downloads and ZIP edits.

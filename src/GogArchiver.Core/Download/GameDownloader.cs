@@ -331,7 +331,7 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
                     Drm = options.Drm?.ForVersion(new GameVersion(buildId)
                     {
                         Language = options.Language, Architecture = "", Dlcs = plan?.DlcIds ?? [],
-                        ContentRevision = options.Platform == GamePlatform.Windows ? 1 : PlatformBackup.CurrentContentRevision,
+                        ContentRevision = options.Platform == GamePlatform.Windows ? 1 : 2,
                     }) ?? DrmInfo.ForStore("gog"),
                     BuildId = buildId,
                     VersionName = versionName,

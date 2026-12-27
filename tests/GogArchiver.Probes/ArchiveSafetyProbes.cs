@@ -4,11 +4,14 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using GameArchiver.Core;
 using GogArchiver.Cli;
 using GogArchiver.Core;
 using GogArchiver.Core.Download;
 using GogArchiver.Core.Download.Zip;
 using GogArchiver.Core.Library;
+using SteamArchiver.Core;
+using SteamStore = SteamArchiver.Core.SteamClient;
 
 namespace GogArchiver.Probes;
 
@@ -93,6 +96,7 @@ public static class ArchiveSafetyProbes
             Probe.Check("--deep --fix succeeds when every payload is intact",
                 repaired.Code == 0 && repaired.Output.Contains("1 repaired, 0 broken"));
             await PublicationFailureAsync(root);
+            await SteamPublicationFailureAsync(root);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -179,6 +183,188 @@ public static class ArchiveSafetyProbes
         Probe.Check("a successful retry commits the new archive before removing the old one",
             result.Outcome == DownloadOutcome.Completed && File.Exists(result.ArchivePath)
             && !File.Exists(previous) && (await BackupManifest.LoadAsync(directory))!.Platforms[GamePlatform.Windows].BuildId == "new");
+
+        // Post-commit cleanup failure on an unreferenced previous ZIP must not fail the completed backup.
+        var lockedPrevious = result.ArchivePath!;
+        File.Delete(lockedPrevious);
+        Directory.CreateDirectory(lockedPrevious);
+        try
+        {
+            var forced = await downloader.RunAsync(game, options with { Force = true });
+            Probe.Check("GOG reports a warning instead of failing when removing an unreferenced previous ZIP fails after commit",
+                forced.Outcome == DownloadOutcome.Completed && forced.ArchivePath != lockedPrevious
+                && File.Exists(forced.ArchivePath) && !string.IsNullOrWhiteSpace(forced.Detail)
+                && (await BackupManifest.LoadAsync(directory))!.Platforms[GamePlatform.Windows].ArchiveName == Path.GetFileName(forced.ArchivePath)
+                && !Directory.Exists(Path.Combine(options.StagingDirectory, $"{game.LegacyDirectoryName}__windows")));
+        }
+        finally { if (Directory.Exists(lockedPrevious)) Directory.Delete(lockedPrevious); }
+    }
+
+    private static async Task SteamPublicationFailureAsync(string root)
+    {
+        var fixture = new SteamPublicationFixture();
+        await using var steam = new SteamStore(fixture);
+        var options = new ArchiveOptions
+        {
+            OutputRoot = Path.Combine(root, "steam-out"),
+            StagingRoot = Path.Combine(root, "steam-stage"),
+            Platform = GameOs.Windows,
+            MaxConnections = 1,
+            CompressionThreads = 1,
+            Reuse = false,
+            WriteLauncher = false,
+        };
+        var first = await steam.DownloadAsync("1", options);
+        var directory = Path.GetDirectoryName(first.ArchivePath!)!;
+        var previousPath = first.ArchivePath!;
+        var originalBytes = await File.ReadAllBytesAsync(previousPath);
+        var metadataPath = Path.Combine(directory, ArchiveMetadata.FileName);
+        var originalMetadata = await File.ReadAllTextAsync(metadataPath);
+
+        // Serve different content under the exact same Steam build and manifest IDs.
+        fixture.Payload = "NEW!";
+
+        // 1. Metadata save failure during --force with matching version must neither overwrite
+        // the existing ZIP nor leave the uncommitted replacement behind.
+        var savedMetadata = Path.Combine(directory, "saved-metadata.json");
+        var blocked = false;
+        var intactAtPublish = false;
+        var separateArchiveAtPublish = false;
+        var blockProgress = new InlineProgress<ArchiveProgress>(p =>
+        {
+            if (p.Phase != "publish" || blocked) return;
+            intactAtPublish = File.Exists(previousPath) && File.ReadAllBytes(previousPath).SequenceEqual(originalBytes);
+            separateArchiveAtPublish = Directory.EnumerateFiles(directory, "*.zip").Count() == 2;
+            File.Move(metadataPath, savedMetadata);
+            Directory.CreateDirectory(metadataPath);
+            blocked = true;
+        });
+        var failed = false;
+        try { await steam.DownloadAsync("1", options with { Force = true }, blockProgress); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; }
+        finally
+        {
+            if (blocked)
+            {
+                Directory.Delete(metadataPath);
+                File.Move(savedMetadata, metadataPath);
+            }
+        }
+        Probe.Check("Steam --force with a matching version keeps the previous ZIP intact and removes the uncommitted replacement on metadata commit failure",
+            blocked && failed && intactAtPublish && separateArchiveAtPublish
+            && File.Exists(previousPath) && (await File.ReadAllBytesAsync(previousPath)).SequenceEqual(originalBytes)
+            && Directory.EnumerateFiles(directory, "*.zip").Count() == 1
+            && !Directory.EnumerateFiles(directory, "*.tmp").Any()
+            && await File.ReadAllTextAsync(metadataPath) == originalMetadata
+            && (await ArchiveMetadata.LoadAsync(directory))!.Platforms[GameOs.Windows].ArchiveName == Path.GetFileName(previousPath));
+
+        // 2. Cancellation after publication and before metadata commit must also keep the old
+        // ZIP intact and remove the uncommitted replacement.
+        using (var cts = new CancellationTokenSource())
+        {
+            var cancelled = false;
+            var cancelProgress = new InlineProgress<ArchiveProgress>(p =>
+            {
+                if (p.Phase == "publish") cts.Cancel();
+            });
+            try { await steam.DownloadAsync("1", options with { Force = true }, cancelProgress, cts.Token); }
+            catch (OperationCanceledException) { cancelled = true; }
+            Probe.Check("Steam --force with a matching version removes the uncommitted replacement on cancellation before metadata commits",
+                cancelled && File.Exists(previousPath) && (await File.ReadAllBytesAsync(previousPath)).SequenceEqual(originalBytes)
+                && Directory.EnumerateFiles(directory, "*.zip").Count() == 1
+                && await File.ReadAllTextAsync(metadataPath) == originalMetadata);
+        }
+
+        // 3. A successful --force retry commits the new archive under a unique name and removes the old one.
+        var retried = await steam.DownloadAsync("1", options with { Force = true });
+        string ReadEntry(string zipPath, string entry)
+        {
+            using var zip = ZipFile.OpenRead(zipPath);
+            using var reader = new StreamReader(zip.GetEntry(entry)!.Open());
+            return reader.ReadToEnd();
+        }
+        Probe.Check("Steam --force retry publishes to a distinct archive name, commits metadata, and removes the previous ZIP",
+            retried.Outcome == ArchiveOutcome.Completed && retried.ArchivePath != previousPath
+            && File.Exists(retried.ArchivePath) && !File.Exists(previousPath)
+            && Directory.EnumerateFiles(directory, "*.zip").Count() == 1
+            && ReadEntry(retried.ArchivePath!, "game.exe") == "NEW!"
+            && (await ArchiveMetadata.LoadAsync(directory))!.Platforms[GameOs.Windows].ArchiveName == Path.GetFileName(retried.ArchivePath)
+            && !Directory.EnumerateDirectories(options.StagingDirectory).Any()
+            && !Directory.EnumerateFiles(options.StagingDirectory, "*.state.json").Any());
+
+        // 4. Updating to a new manifest removes an uncommitted replacement when metadata commit fails.
+        var currentPath = retried.ArchivePath!;
+        var currentBytes = await File.ReadAllBytesAsync(currentPath);
+        var currentMetadata = await File.ReadAllTextAsync(metadataPath);
+        fixture.Revision++;
+        fixture.Payload = "REV2";
+        blocked = false;
+        failed = false;
+        var updateBlock = new InlineProgress<ArchiveProgress>(p =>
+        {
+            if (p.Phase != "publish" || blocked) return;
+            File.Move(metadataPath, savedMetadata);
+            Directory.CreateDirectory(metadataPath);
+            blocked = true;
+        });
+        try { await steam.DownloadAsync("1", options, updateBlock); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; }
+        finally
+        {
+            if (blocked)
+            {
+                Directory.Delete(metadataPath);
+                File.Move(savedMetadata, metadataPath);
+            }
+        }
+        Probe.Check("Steam update removes an uncommitted replacement archive when metadata commit fails",
+            blocked && failed && File.Exists(currentPath) && (await File.ReadAllBytesAsync(currentPath)).SequenceEqual(currentBytes)
+            && Directory.EnumerateFiles(directory, "*.zip").Count() == 1
+            && await File.ReadAllTextAsync(metadataPath) == currentMetadata);
+
+        // 5. Post-commit cleanup failure on the previous unreferenced ZIP returns Completed with a warning and cleans staging.
+        File.Delete(currentPath);
+        Directory.CreateDirectory(currentPath);
+        try
+        {
+            var warningResult = await steam.DownloadAsync("1", options with { Force = true });
+            Probe.Check("Steam reports a warning instead of failing when removing an unreferenced previous ZIP fails after commit",
+                warningResult.Outcome == ArchiveOutcome.Completed && warningResult.ArchivePath != currentPath
+                && File.Exists(warningResult.ArchivePath) && !string.IsNullOrWhiteSpace(warningResult.Detail)
+                && ReadEntry(warningResult.ArchivePath!, "game.exe") == "REV2"
+                && (await ArchiveMetadata.LoadAsync(directory))!.Platforms[GameOs.Windows].ArchiveName == Path.GetFileName(warningResult.ArchivePath)
+                && !Directory.EnumerateDirectories(options.StagingDirectory).Any()
+                && !Directory.EnumerateFiles(options.StagingDirectory, "*.state.json").Any());
+        }
+        finally { if (Directory.Exists(currentPath)) Directory.Delete(currentPath); }
+    }
+
+    private sealed class SteamPublicationFixture : ISteamSession, ISteamContentSession
+    {
+        public string Payload = "OLD!";
+        public ulong Revision = 1;
+        public Task<IReadOnlyDictionary<uint, string>> GetOwnedGamesAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyDictionary<uint, string>>(new Dictionary<uint, string> { [1] = "Publication" });
+        public Task<IReadOnlySet<uint>> GetOwnedAppIdsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlySet<uint>>(new HashSet<uint> { 1 });
+        public Task<SteamApp> GetAppAsync(uint appId, CancellationToken ct) =>
+            Task.FromResult(new SteamApp(1, "Publication")
+            {
+                Platforms = [GameOs.Windows],
+                Builds = new() { ["public"] = "1" },
+                Depots = [new(10) { OsList = "windows", Manifests = new() { ["public"] = 100 + Revision } }],
+            });
+        public Task<ISteamContentSession> OpenContentAsync(long maxBytesPerSecond, CancellationToken ct) =>
+            Task.FromResult<ISteamContentSession>(this);
+        public Task<SteamManifest> GetManifestAsync(SteamDepotRequest depot, CancellationToken ct)
+        {
+            var bytes = Encoding.UTF8.GetBytes(Payload);
+            var hash = Convert.ToHexStringLower(SHA1.HashData(bytes));
+            return Task.FromResult(new SteamManifest(depot, [new("game.exe", bytes.Length, hash, [new(hash, 0, 0, bytes.Length, bytes.Length)])]));
+        }
+        public Task<byte[]> GetChunkAsync(SteamDepotRequest depot, SteamChunk chunk, CancellationToken ct) =>
+            Task.FromResult(Encoding.UTF8.GetBytes(Payload));
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class DepotFixture : HttpMessageHandler

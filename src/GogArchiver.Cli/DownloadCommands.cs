@@ -183,6 +183,7 @@ public static class DownloadCommands
             {
                 case DownloadOutcome.Completed:
                     Console.WriteLine($"Done: {result.ArchivePath}");
+                    if (result.Detail is not null) Console.Error.WriteLine($"Warning: {result.Detail}");
                     completed.Add(game.Title);
                     break;
                 case DownloadOutcome.AlreadyDone:

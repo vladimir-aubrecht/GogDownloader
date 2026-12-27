@@ -482,6 +482,8 @@ public static partial class ArchiveCommandLine
                         Console.Error.Write($"\r{key} {p.Phase}: {p.Bytes}/{p.TotalBytes} bytes, {p.Files}/{p.TotalFiles} files       ")), ct);
                     Console.Error.WriteLine();
                     Console.WriteLine($"{result.Outcome}: {result.Key} {result.ArchivePath ?? result.Detail}");
+                    if (result.Outcome == ArchiveOutcome.Completed && result.Detail is not null)
+                        Console.Error.WriteLine($"Warning: {result.Key}: {result.Detail}");
                     failed |= result.Outcome is not ArchiveOutcome.Completed and not ArchiveOutcome.AlreadyDone and not ArchiveOutcome.SkippedSize;
                 }
                 catch (Exception e) when (e is not OperationCanceledException) { Console.Error.WriteLine($"Failed {key}: {e.Message}"); failed = true; }

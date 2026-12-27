@@ -302,7 +302,8 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
             // A version label does not identify content: languages, DLC and republished
             // builds can share it. Never overwrite an archive before metadata commits.
             var previous = existing?.Platforms.GetValueOrDefault(options.Platform)?.ArchiveName;
-            if (File.Exists(Path.Combine(gameDirectory, archiveName)))
+            if (Path.Exists(Path.Combine(gameDirectory, archiveName))
+                || existing?.Platforms.Values.Any(p => string.Equals(p.ArchiveName, archiveName, StringComparison.OrdinalIgnoreCase)) == true)
                 archiveName = GameArchiver.Core.UniqueArchiveName.Create(archiveName);
             var archivePath = Path.Combine(gameDirectory, archiveName);
             var committed = false;
@@ -356,8 +357,20 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
 
             // Keep the previous archive until the manifest commits. If saving fails or is
             // cancelled, the on-disk manifest must still reference an intact backup.
-            if (previous is not null && previous != archiveName)
-                File.Delete(Path.Combine(gameDirectory, previous));
+            string? detail = null;
+            if (previous is not null && !string.Equals(previous, archiveName, StringComparison.OrdinalIgnoreCase))
+            {
+                string? previousPath = null;
+                try
+                {
+                    previousPath = ArchivePaths.Within(gameDirectory, previous);
+                    var stillReferenced = existing?.Platforms.Any(p => p.Key != options.Platform
+                        && string.Equals(ArchivePaths.Within(gameDirectory, p.Value.ArchiveName), previousPath, StringComparison.OrdinalIgnoreCase)) == true;
+                    if (!stillReferenced) File.Delete(previousPath);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { detail = $"Committed; previous unreferenced ZIP could not be removed: {previousPath ?? previous}: {e.Message}"; }
+            }
 
             // Only a finished backup may throw its staging away. An interrupted run keeps it,
             // so the next one resumes instead of re-downloading tens of gigabytes.
@@ -370,7 +383,7 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
             var scratch = Path.Combine(options.StagingDirectory, $"{game.Id}.x");
             if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
 
-            return new DownloadResult(DownloadOutcome.Completed, archivePath);
+            return new DownloadResult(DownloadOutcome.Completed, archivePath, detail);
         }
         catch (DownloadIncompleteException e)
         {
@@ -389,7 +402,7 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
     private static void SafeDelete(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); }
-        catch (IOException) { /* a leftover partial is harmless; the manifest is what counts */ }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* a leftover partial is harmless; the manifest is what counts */ }
     }
 
     /// <summary>

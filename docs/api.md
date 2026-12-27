@@ -400,8 +400,11 @@ Cancellation finishes an already-started ownership write. An I/O failure during 
 leaves an invalid claim and subsequent allocation fails safely instead of adopting the folder.
 Steam resumes full files and chunks only after SHA-1 verification and removes unplanned staging
 paths. Reuse from previous ZIPs is also rehashed. Steam archives include a content-selection
-fingerprint in the version tag, so changing DLC/language/manifests cannot overwrite the previous
-ZIP before the replacement metadata commits. Staging markers and lock files live outside the ZIP.
+fingerprint in the version tag, and colliding or forced rebuilds publish to a unique
+`(revision-<id>)` name so an existing ZIP is never overwritten before replacement metadata commits.
+Uncommitted replacements are removed on failure or cancellation, while post-commit removal failures
+for an unreferenced previous ZIP are reported as warnings. Staging markers and lock files live
+outside the ZIP.
 
 ## Current Steam scope and verification
 

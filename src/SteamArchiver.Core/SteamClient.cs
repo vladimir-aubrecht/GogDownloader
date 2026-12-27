@@ -550,11 +550,17 @@ public sealed class SteamClient : IGameStore
             await using var destination = File.Create(target);
             await source.CopyToAsync(destination, ct);
         }
-        // Distinct content selections must never overwrite the previous ZIP before metadata
-        // commits, even if Steam reused its build number or the user changed language/DLC.
+        // A matching version or selection does not imply identical content (e.g., --force
+        // or republished files). Never overwrite an existing ZIP before metadata commits.
         var fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(selection.Version, ArchiveJson.Options)))[..12];
         var archiveName = ArchiveName.For(selection.Game, options.Platform, $"{selection.Version.Name}-{fingerprint}", portable: false);
         var archivePath = Path.Combine(location.Directory, archiveName);
+        if (Path.Exists(archivePath)
+            || location.Metadata.Platforms.Values.Any(p => string.Equals(p.ArchiveName, archiveName, StringComparison.OrdinalIgnoreCase)))
+        {
+            archiveName = UniqueArchiveName.Create(archiveName, "revision");
+            archivePath = Path.Combine(location.Directory, archiveName);
+        }
         var unixModes = new Dictionary<string, UnixFileMode>(comparer);
         if (options.Platform != GameOs.Windows)
         {
@@ -563,24 +569,52 @@ public sealed class SteamClient : IGameStore
             foreach (var link in layout.Links) unixModes[link.Path] = unixModes[link.Target];
             foreach (var directory in directories) unixModes[directory] = UnixArchivePermissions.Executable;
         }
-        await ArchivePublisher.PublishAsync(staging, archivePath, options.CompressionThreads, options.Verify, progress, ct, unixModes);
-        var backedFiles = files.Values.ToDictionary(f => f.File.Path, f => new ArchivedFile(f.File.Sha1, f.File.Size));
-        foreach (var link in layout.Links) backedFiles[link.Path] = backedFiles[link.Target];
-        var osName = options.Platform switch { GameOs.Windows => "windows", GameOs.Mac => "macos", _ => "linux" };
-        var launch = selection.App.Launches.FirstOrDefault(l =>
-            (l.OsList.Length == 0 || l.OsList.Split(',').Contains(osName, StringComparer.OrdinalIgnoreCase))
-            && expectedFiles.Contains(l.Executable.Replace('\\', '/')));
-        location.Metadata.Platforms[options.Platform] = new()
+        var committed = false;
+        try
         {
-            Version = selection.Version, ArchiveName = archiveName, ArchiveSize = new FileInfo(archivePath).Length,
-            InstalledSize = totalSize, Files = backedFiles, RuntimeRequirement = "steam-or-game-specific-drm; portability-not-verified",
-            Drm = options.Drm?.ForVersion(selection.Version) ?? new(),
-            LaunchExecutable = launch?.Executable.Replace('\\', '/'), LaunchParameters = launch?.Arguments,
-        };
-        await location.Metadata.SaveAsync(location.Directory, ct);
-        if (previous is not null && previous.ArchiveName != archiveName) File.Delete(ArchivePaths.Within(location.Directory, previous.ArchiveName));
+            await ArchivePublisher.PublishAsync(staging, archivePath, options.CompressionThreads, options.Verify, progress, ct, unixModes);
+            var backedFiles = files.Values.ToDictionary(f => f.File.Path, f => new ArchivedFile(f.File.Sha1, f.File.Size));
+            foreach (var link in layout.Links) backedFiles[link.Path] = backedFiles[link.Target];
+            var osName = options.Platform switch { GameOs.Windows => "windows", GameOs.Mac => "macos", _ => "linux" };
+            var launch = selection.App.Launches.FirstOrDefault(l =>
+                (l.OsList.Length == 0 || l.OsList.Split(',').Contains(osName, StringComparer.OrdinalIgnoreCase))
+                && expectedFiles.Contains(l.Executable.Replace('\\', '/')));
+            location.Metadata.Platforms[options.Platform] = new()
+            {
+                Version = selection.Version, ArchiveName = archiveName, ArchiveSize = new FileInfo(archivePath).Length,
+                InstalledSize = totalSize, Files = backedFiles, RuntimeRequirement = "steam-or-game-specific-drm; portability-not-verified",
+                Drm = options.Drm?.ForVersion(selection.Version) ?? new(),
+                LaunchExecutable = launch?.Executable.Replace('\\', '/'), LaunchParameters = launch?.Arguments,
+            };
+            await location.Metadata.SaveAsync(location.Directory, ct);
+            committed = true;
+        }
+        finally
+        {
+            if (!committed) SafeDelete(archivePath);
+        }
+        string? detail = null;
+        if (previous is not null && !string.Equals(previous.ArchiveName, archiveName, StringComparison.OrdinalIgnoreCase))
+        {
+            string? previousPath = null;
+            try
+            {
+                previousPath = ArchivePaths.Within(location.Directory, previous.ArchiveName);
+                var stillReferenced = location.Metadata.Platforms.Values.Any(p => string.Equals(
+                    ArchivePaths.Within(location.Directory, p.ArchiveName), previousPath, StringComparison.OrdinalIgnoreCase));
+                if (!stillReferenced) File.Delete(previousPath);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { detail = $"Committed; previous unreferenced ZIP could not be removed: {previousPath ?? previous.ArchiveName}: {e.Message}"; }
+        }
         Directory.Delete(staging, true); File.Delete(marker);
-        return new(selection.Game.Key, ArchiveOutcome.Completed, archivePath);
+        return new(selection.Game.Key, ArchiveOutcome.Completed, archivePath, detail);
+    }
+
+    private static void SafeDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* preserve the original failure */ }
     }
 
     private static string LinkTarget(string path, string target)

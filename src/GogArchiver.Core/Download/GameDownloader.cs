@@ -280,6 +280,10 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
                     : null;
 
                 await MaterializeAsync(staging, source!, plan!, resumable, cache, options, progress, ct);
+
+                if (options.Platform == GamePlatform.Windows)
+                    await GogSupportLayout.ApplyDepotSupportAsync(
+                        staging, options.Language, game.Id.ToString(), ct);
             }
 
             // A single entry point in the archive root, from the depot's own launch metadata.

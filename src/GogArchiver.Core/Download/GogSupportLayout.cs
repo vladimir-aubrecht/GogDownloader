@@ -1,0 +1,572 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using GameArchiver.Core;
+using GogArchiver.Core.Content;
+
+namespace GogArchiver.Core.Download;
+
+/// <summary>
+/// Materializes GOG support files into the portable game root (`{app}`), following
+/// `goggame-*.script` `supportData` instructions and falling back to `{supportDir}/app` when no
+/// script governs it.
+///
+/// Both GOG Windows sources separate runtime config and initial save files from the main game
+/// files: Galaxy depots tag them as `support` (staged under `gog-support/{productId}/`), and
+/// Inno Setup installers unpack them under `__support/`. Without applying `{app}`-targeted
+/// instructions, portable ZIPs leave required `.cfg`/`.conf`/`.ini` files in a subdirectory
+/// instead of the game folder.
+/// </summary>
+internal static class GogSupportLayout
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private const string AppPlaceholder = "{app}";
+    private const string SupportDirPlaceholder = "{supportDir}";
+    private const string SupportSubdirectory = "gog-support";
+
+    /// <summary>
+    /// Applies `goggame-*.script` `supportData` actions targeting `{app}` for a Galaxy depot
+    /// download. Source files stay under `gog-support/{productId}/` so non-`{app}` files
+    /// (such as `{userappdata}` configs) and `ArchiveCache` reuse remain intact.
+    /// </summary>
+    internal static async Task ApplyDepotSupportAsync(
+        string staging, string language, string? primaryProductId, CancellationToken ct)
+    {
+        var supportRoot = Path.Combine(staging, SupportSubdirectory);
+        var governedProducts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var scriptPath in FindScripts(staging, primaryProductId))
+        {
+            ct.ThrowIfCancellationRequested();
+            var script = await TryReadScriptAsync(scriptPath, ct);
+            if (script is null) continue;
+
+            var productId = ResolveProductId(script, scriptPath);
+            string? supportDirectory = null;
+            if (productId is not null)
+            {
+                var candidate = Path.Combine(supportRoot, productId);
+                if (Directory.Exists(candidate) && !IsReparsePoint(candidate))
+                    supportDirectory = candidate;
+            }
+
+            var governsApp = await ApplyScriptAsync(script, staging, supportDirectory, language, ct);
+            if (governsApp && productId is not null)
+                governedProducts.Add(productId);
+        }
+
+        if (!Directory.Exists(supportRoot) || IsReparsePoint(supportRoot)) return;
+
+        foreach (var productDirectory in Directory.EnumerateDirectories(supportRoot)
+                     .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsReparsePoint(productDirectory)) continue;
+            var productId = Path.GetFileName(productDirectory);
+            if (governedProducts.Contains(productId)) continue;
+
+            if (TryResolveExistingPath(productDirectory, ["app"], out var appSupport)
+                && Directory.Exists(appSupport) && !IsReparsePoint(appSupport))
+                await CopyDirectoryAsync(appSupport, staging, overwrite: false, ct);
+        }
+    }
+
+    /// <summary>
+    /// Applies `goggame-*.script` `supportData` actions targeting `{app}` for an Inno Setup
+    /// extraction, reading `{supportDir}` from each extracted `__support` directory.
+    /// </summary>
+    internal static async Task ApplyInnoSupportAsync(
+        string staging, IReadOnlyList<string> supportDirectories, string language, CancellationToken ct)
+    {
+        var existingSupportDirs = supportDirectories
+            .Where(d => Directory.Exists(d) && !IsReparsePoint(d))
+            .ToList();
+        var scripts = FindScripts(staging, primaryProductId: null);
+
+        if (existingSupportDirs.Count == 0)
+        {
+            foreach (var scriptPath in scripts)
+            {
+                ct.ThrowIfCancellationRequested();
+                var script = await TryReadScriptAsync(scriptPath, ct);
+                if (script is not null)
+                    await ApplyScriptAsync(script, staging, supportDirectory: null, language, ct);
+            }
+            return;
+        }
+
+        var governsApp = false;
+        foreach (var supportDirectory in existingSupportDirs)
+        {
+            foreach (var scriptPath in scripts)
+            {
+                ct.ThrowIfCancellationRequested();
+                var script = await TryReadScriptAsync(scriptPath, ct);
+                if (script is null) continue;
+                if (await ApplyScriptAsync(script, staging, supportDirectory, language, ct))
+                    governsApp = true;
+            }
+        }
+
+        if (governsApp) return;
+
+        foreach (var supportDirectory in existingSupportDirs)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (TryResolveExistingPath(supportDirectory, ["app"], out var appSupport)
+                && Directory.Exists(appSupport) && !IsReparsePoint(appSupport))
+                await CopyDirectoryAsync(appSupport, staging, overwrite: false, ct);
+        }
+    }
+
+    /// <summary>
+    /// Moves or merges <paramref name="sourceDirectory"/> into <paramref name="staging"/>,
+    /// matching existing directory and file names case-insensitively so Linux hosts do not
+    /// create case-duplicate Windows trees.
+    /// </summary>
+    internal static void MergeDirectoryIntoStaging(
+        string sourceDirectory,
+        string staging,
+        bool overwrite,
+        Func<string, bool>? skipTopLevelDirectory,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(sourceDirectory) || IsReparsePoint(sourceDirectory)) return;
+        Directory.CreateDirectory(staging);
+        MergeDirectoryCore(sourceDirectory, staging, overwrite, skipTopLevelDirectory, isTopLevel: true, ct);
+    }
+
+    private static void MergeDirectoryCore(
+        string sourceDirectory,
+        string destinationDirectory,
+        bool overwrite,
+        Func<string, bool>? skipTopLevelDirectory,
+        bool isTopLevel,
+        CancellationToken ct)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(sourceDirectory)
+                     .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsReparsePoint(entry)) continue;
+
+            var name = Path.GetFileName(entry);
+            if (Directory.Exists(entry))
+            {
+                if (isTopLevel && skipTopLevelDirectory is not null && skipTopLevelDirectory(name))
+                    continue;
+
+                var existing = FindExistingEntry(destinationDirectory, name);
+                if (existing is null)
+                {
+                    var target = Path.Combine(destinationDirectory, name);
+                    if (!ContainsReparsePoint(entry))
+                    {
+                        Directory.Move(entry, target);
+                        continue;
+                    }
+                    Directory.CreateDirectory(target);
+                    MergeDirectoryCore(entry, target, overwrite, skipTopLevelDirectory: null, isTopLevel: false, ct);
+                }
+                else if (Directory.Exists(existing) && !IsReparsePoint(existing))
+                {
+                    MergeDirectoryCore(entry, existing, overwrite, skipTopLevelDirectory: null, isTopLevel: false, ct);
+                }
+            }
+            else if (File.Exists(entry))
+            {
+                var existing = FindExistingEntry(destinationDirectory, name);
+                if (existing is not null)
+                {
+                    if (!overwrite || Directory.Exists(existing) || IsReparsePoint(existing)) continue;
+                    File.Delete(existing);
+                }
+
+                File.Move(entry, Path.Combine(destinationDirectory, name), overwrite: true);
+            }
+        }
+    }
+
+    private static async Task<bool> ApplyScriptAsync(
+        GogInstallScript script, string staging, string? supportDirectory, string language, CancellationToken ct)
+    {
+        var governsApp = false;
+        if (script.Actions is null) return false;
+
+        foreach (var action in script.Actions)
+        {
+            ct.ThrowIfCancellationRequested();
+            var install = action.Install;
+            if (install is null || !string.Equals(install.Action, "supportData", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var args = install.Arguments;
+            if (args is null) continue;
+
+            if (!string.IsNullOrWhiteSpace(args.Source)
+                && TryParsePlaceholder(args.Source, SupportDirPlaceholder, out var sourceCheck, out _)
+                && (sourceCheck.Length == 0 || sourceCheck[0].Equals("app", StringComparison.OrdinalIgnoreCase)))
+                governsApp = true;
+
+            if (!MatchesLanguage(action.Languages, language))
+                continue;
+
+            if (string.IsNullOrWhiteSpace(args.Target)
+                || !TryParsePlaceholder(args.Target, AppPlaceholder, out var targetSegments, out var targetTrailingSlash))
+                continue;
+
+            var overwrite = ReadBool(args.Overwrite);
+            var type = args.Type?.Trim();
+
+            if (string.IsNullOrWhiteSpace(args.Source))
+            {
+                if (string.Equals(type, "folder", StringComparison.OrdinalIgnoreCase) && targetSegments.Length > 0)
+                    EnsureDirectoryWithin(staging, targetSegments);
+                continue;
+            }
+
+            if (!TryResolveSourcePath(args.Source, staging, supportDirectory, out var sourcePath))
+                continue;
+
+            var isFolder = string.Equals(type, "folder", StringComparison.OrdinalIgnoreCase)
+                || (string.IsNullOrEmpty(type) && Directory.Exists(sourcePath));
+
+            if (isFolder)
+            {
+                if (!Directory.Exists(sourcePath) || IsReparsePoint(sourcePath)) continue;
+                var targetDir = EnsureDirectoryWithin(staging, targetSegments);
+                if (targetDir is not null)
+                    await CopyDirectoryAsync(sourcePath, targetDir, overwrite, ct);
+            }
+            else
+            {
+                if (!File.Exists(sourcePath) || IsReparsePoint(sourcePath)) continue;
+                var fileSegments = targetSegments;
+                if (fileSegments.Length == 0 || targetTrailingSlash
+                    || (TryResolveExistingPath(staging, fileSegments, out var existingTarget) && Directory.Exists(existingTarget)))
+                    fileSegments = [.. fileSegments, Path.GetFileName(sourcePath)];
+
+                await CopyFileIntoTargetAsync(sourcePath, staging, fileSegments, overwrite, ct);
+            }
+        }
+
+        return governsApp;
+    }
+
+    private static bool TryResolveSourcePath(
+        string rawSource, string staging, string? supportDirectory, out string resolved)
+    {
+        resolved = "";
+        if (TryParsePlaceholder(rawSource, SupportDirPlaceholder, out var supportSegments, out _))
+        {
+            if (supportDirectory is null) return false;
+            return TryResolveExistingPath(supportDirectory, supportSegments, out resolved);
+        }
+
+        if (TryParsePlaceholder(rawSource, AppPlaceholder, out var appSegments, out _))
+            return TryResolveExistingPath(staging, appSegments, out resolved);
+
+        return false;
+    }
+
+    private static async Task CopyDirectoryAsync(
+        string sourceDirectory, string destinationDirectory, bool overwrite, CancellationToken ct)
+    {
+        Directory.CreateDirectory(destinationDirectory);
+
+        foreach (var entry in Directory.EnumerateFileSystemEntries(sourceDirectory)
+                     .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsReparsePoint(entry)) continue;
+
+            var name = Path.GetFileName(entry);
+            if (Directory.Exists(entry))
+            {
+                var existing = FindExistingEntry(destinationDirectory, name);
+                if (existing is not null && !Directory.Exists(existing)) continue;
+                var targetSubdir = existing ?? Path.Combine(destinationDirectory, name);
+                if (existing is not null && IsReparsePoint(existing)) continue;
+                await CopyDirectoryAsync(entry, targetSubdir, overwrite, ct);
+            }
+            else if (File.Exists(entry))
+            {
+                await CopyFileToDirectoryAsync(entry, destinationDirectory, name, overwrite, ct);
+            }
+        }
+    }
+
+    private static async Task CopyFileIntoTargetAsync(
+        string sourceFile, string staging, string[] targetSegments, bool overwrite, CancellationToken ct)
+    {
+        if (targetSegments.Length == 0) return;
+
+        var parentDir = targetSegments.Length == 1
+            ? staging
+            : EnsureDirectoryWithin(staging, targetSegments[..^1]);
+        if (parentDir is null) return;
+
+        await CopyFileToDirectoryAsync(sourceFile, parentDir, targetSegments[^1], overwrite, ct);
+    }
+
+    private static async Task CopyFileToDirectoryAsync(
+        string sourceFile, string destinationDirectory, string fileName, bool overwrite, CancellationToken ct)
+    {
+        var existing = FindExistingEntry(destinationDirectory, fileName);
+        if (existing is not null)
+        {
+            if (!overwrite || Directory.Exists(existing) || IsReparsePoint(existing)) return;
+            if (string.Equals(Path.GetFullPath(sourceFile), Path.GetFullPath(existing),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                return;
+        }
+
+        var destination = Path.Combine(destinationDirectory, fileName);
+        var temp = destination + $".{Guid.NewGuid():N}.tmp";
+        var committed = false;
+        try
+        {
+            await using (var source = File.OpenRead(sourceFile))
+            await using (var target = File.Create(temp))
+            {
+                var buffer = new byte[1 << 16];
+                int read;
+                while ((read = await source.ReadAsync(buffer, ct)) > 0)
+                    await target.WriteAsync(buffer.AsMemory(0, read), ct);
+            }
+
+            if (existing is not null && !string.Equals(existing, destination, StringComparison.Ordinal))
+                File.Delete(existing);
+            File.Move(temp, destination, overwrite: true);
+            committed = true;
+        }
+        finally
+        {
+            if (!committed && File.Exists(temp))
+                try { File.Delete(temp); } catch (IOException) { }
+        }
+    }
+
+    private static string? EnsureDirectoryWithin(string root, IReadOnlyList<string> segments)
+    {
+        var current = Path.GetFullPath(root);
+        if (IsReparsePoint(current)) return null;
+
+        foreach (var segment in segments)
+        {
+            var existing = FindExistingEntry(current, segment);
+            if (existing is not null)
+            {
+                if (!Directory.Exists(existing) || IsReparsePoint(existing)) return null;
+                current = existing;
+            }
+            else
+            {
+                current = Path.Combine(current, segment);
+                Directory.CreateDirectory(current);
+            }
+        }
+
+        return current;
+    }
+
+    private static bool TryResolveExistingPath(string root, IReadOnlyList<string> segments, out string resolved)
+    {
+        resolved = "";
+        var current = Path.GetFullPath(root);
+        if (!Directory.Exists(current) || IsReparsePoint(current)) return false;
+
+        foreach (var segment in segments)
+        {
+            if (!Directory.Exists(current)) return false;
+            var match = FindExistingEntry(current, segment);
+            if (match is null || IsReparsePoint(match)) return false;
+            current = match;
+        }
+
+        resolved = current;
+        return true;
+    }
+
+    private static string? FindExistingEntry(string directory, string name)
+    {
+        var exact = Path.Combine(directory, name);
+        if (File.Exists(exact) || Directory.Exists(exact)) return exact;
+
+        if (!Directory.Exists(directory)) return null;
+        foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+            if (string.Equals(Path.GetFileName(entry), name, StringComparison.OrdinalIgnoreCase))
+                return entry;
+        return null;
+    }
+
+    private static bool MatchesLanguage(List<string>? languages, string requested)
+    {
+        if (languages is null || languages.Count == 0) return true;
+
+        var parsed = GogLanguage.Parse(requested);
+        foreach (var raw in languages)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var tag = raw.Trim();
+            if (tag == "*"
+                || tag.Equals("Neutral", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("all", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals(requested, StringComparison.OrdinalIgnoreCase)
+                || parsed?.Matches(tag) == true)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParsePlaceholder(
+        string raw, string placeholder, out string[] segments, out bool trailingSeparator)
+    {
+        segments = [];
+        trailingSeparator = false;
+
+        var trimmed = raw.Trim();
+        if (trimmed.Equals(placeholder, StringComparison.OrdinalIgnoreCase))
+        {
+            trailingSeparator = true;
+            return true;
+        }
+
+        if (!trimmed.StartsWith(placeholder, StringComparison.OrdinalIgnoreCase)
+            || trimmed.Length <= placeholder.Length
+            || trimmed[placeholder.Length] is not ('/' or '\\'))
+            return false;
+
+        var rest = trimmed[(placeholder.Length + 1)..];
+        trailingSeparator = rest.Length == 0 || rest.EndsWith('/') || rest.EndsWith('\\');
+        return TryParseRelativeSegments(rest, out segments);
+    }
+
+    private static bool TryParseRelativeSegments(string raw, out string[] segments)
+    {
+        segments = [];
+        if (raw.Contains(':') || raw.Contains('\0')) return false;
+
+        var normalized = raw.Replace('\\', '/');
+        var parts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var clean = new List<string>(parts.Length);
+        foreach (var part in parts)
+        {
+            if (part == ".") continue;
+            if (part == "..") return false;
+            clean.Add(part);
+        }
+
+        segments = [.. clean];
+        return true;
+    }
+
+    private static List<string> FindScripts(string staging, string? primaryProductId)
+    {
+        if (!Directory.Exists(staging)) return [];
+
+        var primaryName = primaryProductId is null ? null : $"goggame-{primaryProductId}.script";
+        return Directory.EnumerateFiles(staging, "goggame-*.script", SearchOption.TopDirectoryOnly)
+            .OrderBy(p => primaryName is not null
+                && Path.GetFileName(p).Equals(primaryName, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static string? ResolveProductId(GogInstallScript script, string scriptPath)
+    {
+        var candidate = script.ProductId?.Trim();
+        if (string.IsNullOrEmpty(candidate))
+        {
+            var name = Path.GetFileName(scriptPath);
+            const string prefix = "goggame-";
+            const string suffix = ".script";
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+                && name.Length > prefix.Length + suffix.Length)
+                candidate = name[prefix.Length..^suffix.Length];
+        }
+
+        if (string.IsNullOrEmpty(candidate)
+            || candidate.Contains('/') || candidate.Contains('\\')
+            || candidate.Contains(':') || candidate is "." or "..")
+            return null;
+
+        try { ArchivePaths.Relative(candidate); }
+        catch (InvalidDataException) { return null; }
+
+        return candidate;
+    }
+
+    private static async Task<GogInstallScript?> TryReadScriptAsync(string path, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = File.OpenRead(path);
+            return await JsonSerializer.DeserializeAsync<GogInstallScript>(stream, Json, ct);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool ReadBool(JsonElement? element) => element switch
+    {
+        { ValueKind: JsonValueKind.True } => true,
+        { ValueKind: JsonValueKind.False } => false,
+        { ValueKind: JsonValueKind.String } e when bool.TryParse(e.GetString(), out var b) => b,
+        _ => false,
+    };
+
+    private static bool IsReparsePoint(string path)
+    {
+        if (new FileInfo(path).LinkTarget is not null) return true;
+        return (File.Exists(path) || Directory.Exists(path))
+               && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+    }
+
+    private static bool ContainsReparsePoint(string directory)
+    {
+        var pending = new Stack<string>();
+        pending.Push(directory);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (IsReparsePoint(current)) return true;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                if (IsReparsePoint(entry)) return true;
+                if (Directory.Exists(entry)) pending.Push(entry);
+            }
+        }
+        return false;
+    }
+
+    private sealed record GogInstallScript
+    {
+        [JsonPropertyName("productId")] public string? ProductId { get; init; }
+        [JsonPropertyName("actions")] public List<GogScriptAction>? Actions { get; init; }
+    }
+
+    private sealed record GogScriptAction
+    {
+        [JsonPropertyName("languages")] public List<string>? Languages { get; init; }
+        [JsonPropertyName("install")] public GogScriptInstall? Install { get; init; }
+    }
+
+    private sealed record GogScriptInstall
+    {
+        [JsonPropertyName("action")] public string? Action { get; init; }
+        [JsonPropertyName("arguments")] public GogSupportDataArguments? Arguments { get; init; }
+    }
+
+    private sealed record GogSupportDataArguments
+    {
+        [JsonPropertyName("source")] public string? Source { get; init; }
+        [JsonPropertyName("target")] public string? Target { get; init; }
+        [JsonPropertyName("type")] public string? Type { get; init; }
+        [JsonPropertyName("overwrite")] public JsonElement? Overwrite { get; init; }
+    }
+}

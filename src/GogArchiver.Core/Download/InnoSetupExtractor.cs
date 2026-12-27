@@ -63,7 +63,8 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
 
         var setup = await DownloadAsync(installer, installerDirectory, progress, ct);
         progress?.Report(new DownloadProgress("extract", 0, 0, 0, 1));
-        await ExtractAsync(setup, staging, scratch, ct);
+        var language = string.IsNullOrWhiteSpace(installer.Language) ? "en" : installer.Language;
+        await ExtractAsync(setup, staging, scratch, ct, language);
 
         // The zip is made of whatever is in staging, so the installer must not be in it.
         Directory.Delete(installerDirectory, recursive: true);
@@ -154,7 +155,8 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
     /// long-path aware, so every path it creates under scratch counts against Windows MAX_PATH,
     /// and old bundles nest directories deep enough to blow through it.
     /// </summary>
-    internal static async Task ExtractAsync(string setup, string staging, string scratch, CancellationToken ct)
+    internal static async Task ExtractAsync(
+        string setup, string staging, string scratch, CancellationToken ct, string language = "en")
     {
         ct.ThrowIfCancellationRequested();
         if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
@@ -205,23 +207,51 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
             throw new InnoExtractFailedException($"innoextract failed ({process.ExitCode}): {(await stderr).Trim()}");
         }
 
-        var app = Path.Combine(scratch, GameDirectory);
-        var root = Directory.Exists(app) ? app : scratch;
+        var app = FindChildDirectory(scratch, GameDirectory);
+        var supportDirectories = new List<string>();
+        if (FindChildDirectory(scratch, "__support") is { } rootSupport) supportDirectories.Add(rootSupport);
+        if (app is not null && FindChildDirectory(app, "__support") is { } appSupport) supportDirectories.Add(appSupport);
 
         // A previous run may have finished extraction and stopped during zipping. Publish a
         // complete fresh tree instead of merging it with that staging or colliding with its
         // directories. Keep the previous staging untouched until extraction has succeeded.
         if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
         Directory.CreateDirectory(staging);
-        foreach (var source in Directory.EnumerateFileSystemEntries(root))
-        {
-            ct.ThrowIfCancellationRequested();
-            var destination = Path.Combine(staging, Path.GetFileName(source));
-            if (Directory.Exists(source)) Directory.Move(source, destination);
-            else File.Move(source, destination, overwrite: true);
-        }
+
+        // Galaxy-format Inno installers reassemble game files directly in `scratch/` while still
+        // creating `scratch/app/` for icons or empty directories; classic installers put the game
+        // in `scratch/app/`. Merge both into `staging/`, exclude installer bookkeeping, then apply
+        // GOG's `goggame-*.script` supportData instructions (and `__support/app` fallback).
+        GogSupportLayout.MergeDirectoryIntoStaging(
+            scratch, staging, overwrite: true, IsScratchInstallerContainer, ct);
+        if (app is not null)
+            GogSupportLayout.MergeDirectoryIntoStaging(
+                app, staging, overwrite: false, IsAppInstallerContainer, ct);
+
+        await GogSupportLayout.ApplyInnoSupportAsync(staging, supportDirectories, language, ct);
 
         Directory.Delete(scratch, recursive: true);
+    }
+
+    private static bool IsScratchInstallerContainer(string name) =>
+        name.Equals(GameDirectory, StringComparison.OrdinalIgnoreCase)
+        || name.Equals("__support", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("__redist", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("commonappdata", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("tmp", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsAppInstallerContainer(string name) =>
+        name.Equals("__support", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("__redist", StringComparison.OrdinalIgnoreCase);
+
+    private static string? FindChildDirectory(string parent, string name)
+    {
+        var exact = Path.Combine(parent, name);
+        if (Directory.Exists(exact)) return exact;
+        foreach (var dir in Directory.EnumerateDirectories(parent))
+            if (string.Equals(Path.GetFileName(dir), name, StringComparison.OrdinalIgnoreCase))
+                return dir;
+        return null;
     }
 
     /// <summary>

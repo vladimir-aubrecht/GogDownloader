@@ -8,7 +8,7 @@ namespace GogArchiver.Cli;
 public static class DownloadCommands
 {
     public static async Task<int> RunAsync(
-        string[] args, Dictionary<string, string> flags, CancellationToken ct)
+        string[] args, Dictionary<string, string> flags, CancellationToken ct, GameDownloader? downloader = null)
     {
         if (await CommandLine.LoadSnapshotAsync(flags, ct) is not { } snapshot) return 1;
 
@@ -134,18 +134,21 @@ public static class DownloadCommands
             return 0;
         }
 
-        return await DownloadEachAsync(games, downloadOptions, flags, ct);
+        return await DownloadEachAsync(games, downloadOptions, flags, downloader, ct);
     }
 
     private static async Task<int> DownloadEachAsync(
-        List<LibraryEntry> games, DownloadOptions options, Dictionary<string, string> flags, CancellationToken ct)
+        List<LibraryEntry> games, DownloadOptions options, Dictionary<string, string> flags, GameDownloader? downloader, CancellationToken ct)
     {
         if (flags.ContainsKey("verbose"))
             GogArchiver.Core.Download.ContentSource.RetryObserver =
                 reason => Console.Error.WriteLine($"\n  retry {reason}");
 
-        var (api, content, cdn, _) = CommandLine.CreateContent(flags);
-        var downloader = new GameDownloader(api, content, cdn);
+        if (downloader is null)
+        {
+            var (api, content, cdn, _) = CommandLine.CreateContent(flags);
+            downloader = new GameDownloader(api, content, cdn);
+        }
 
         var completed = new List<string>();
         var alreadyDone = new List<string>();

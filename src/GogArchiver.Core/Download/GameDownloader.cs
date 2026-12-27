@@ -358,18 +358,18 @@ public sealed class GameDownloader(GogApiClient api, ContentClient content, Http
             // Keep the previous archive until the manifest commits. If saving fails or is
             // cancelled, the on-disk manifest must still reference an intact backup.
             string? detail = null;
-            var pathComparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-            if (previous is not null && !string.Equals(previous, archiveName, pathComparison))
+            if (previous is not null && !string.Equals(previous, archiveName, StringComparison.OrdinalIgnoreCase))
             {
-                var previousPath = ArchivePaths.Within(gameDirectory, previous);
-                var stillReferenced = existing?.Platforms.Any(p => p.Key != options.Platform
-                    && string.Equals(ArchivePaths.Within(gameDirectory, p.Value.ArchiveName), previousPath, pathComparison)) == true;
-                if (!stillReferenced)
+                string? previousPath = null;
+                try
                 {
-                    try { File.Delete(previousPath); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                    { detail = $"Committed; previous unreferenced ZIP could not be removed: {previousPath}: {e.Message}"; }
+                    previousPath = ArchivePaths.Within(gameDirectory, previous);
+                    var stillReferenced = existing?.Platforms.Any(p => p.Key != options.Platform
+                        && string.Equals(ArchivePaths.Within(gameDirectory, p.Value.ArchiveName), previousPath, StringComparison.OrdinalIgnoreCase)) == true;
+                    if (!stillReferenced) File.Delete(previousPath);
                 }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { detail = $"Committed; previous unreferenced ZIP could not be removed: {previousPath ?? previous}: {e.Message}"; }
             }
 
             // Only a finished backup may throw its staging away. An interrupted run keeps it,

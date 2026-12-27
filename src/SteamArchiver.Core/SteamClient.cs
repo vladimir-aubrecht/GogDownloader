@@ -594,18 +594,18 @@ public sealed class SteamClient : IGameStore
             if (!committed) SafeDelete(archivePath);
         }
         string? detail = null;
-        var pathComparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        if (previous is not null && !string.Equals(previous.ArchiveName, archiveName, pathComparison))
+        if (previous is not null && !string.Equals(previous.ArchiveName, archiveName, StringComparison.OrdinalIgnoreCase))
         {
-            var previousPath = ArchivePaths.Within(location.Directory, previous.ArchiveName);
-            var stillReferenced = location.Metadata.Platforms.Values.Any(p => string.Equals(
-                ArchivePaths.Within(location.Directory, p.ArchiveName), previousPath, pathComparison));
-            if (!stillReferenced)
+            string? previousPath = null;
+            try
             {
-                try { File.Delete(previousPath); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                { detail = $"Committed; previous unreferenced ZIP could not be removed: {previousPath}: {e.Message}"; }
+                previousPath = ArchivePaths.Within(location.Directory, previous.ArchiveName);
+                var stillReferenced = location.Metadata.Platforms.Values.Any(p => string.Equals(
+                    ArchivePaths.Within(location.Directory, p.ArchiveName), previousPath, StringComparison.OrdinalIgnoreCase));
+                if (!stillReferenced) File.Delete(previousPath);
             }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { detail = $"Committed; previous unreferenced ZIP could not be removed: {previousPath ?? previous.ArchiveName}: {e.Message}"; }
         }
         Directory.Delete(staging, true); File.Delete(marker);
         return new(selection.Game.Key, ArchiveOutcome.Completed, archivePath, detail);

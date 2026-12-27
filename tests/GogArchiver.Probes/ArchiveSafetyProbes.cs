@@ -4,6 +4,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using GameArchiver.Cli;
 using GameArchiver.Core;
 using GogArchiver.Cli;
 using GogArchiver.Core;
@@ -196,8 +197,68 @@ public static class ArchiveSafetyProbes
                 && File.Exists(forced.ArchivePath) && !string.IsNullOrWhiteSpace(forced.Detail)
                 && (await BackupManifest.LoadAsync(directory))!.Platforms[GamePlatform.Windows].ArchiveName == Path.GetFileName(forced.ArchivePath)
                 && !Directory.Exists(Path.Combine(options.StagingDirectory, $"{game.LegacyDirectoryName}__windows")));
+
+            // Standalone GOG CLI must write that post-commit warning to stderr while succeeding.
+            var cliPrevious = forced.ArchivePath!;
+            File.Delete(cliPrevious);
+            Directory.CreateDirectory(cliPrevious);
+            try
+            {
+                var snapshotPath = Path.Combine(root, "gog-cli-snapshot.json");
+                await new LibrarySnapshot { SchemaVersion = LibrarySnapshot.CurrentSchema, Games = [game] }.SaveAsync(snapshotPath);
+                var cli = await CaptureStdAsync(() => DownloadCommands.RunAsync(
+                    ["download", game.Slug],
+                    new Dictionary<string, string>
+                    {
+                        ["snapshot"] = snapshotPath, ["out"] = options.OutputRoot, ["staging"] = options.StagingDirectory,
+                        ["platform"] = "windows", ["force"] = "", ["no-reuse"] = "", ["no-launcher"] = "", ["compression-threads"] = "1",
+                    },
+                    default, downloader));
+                Probe.Check("GOG CLI writes post-commit cleanup warnings to stderr on Completed downloads",
+                    cli.Code == 0 && cli.StdOut.Contains("Done: ")
+                    && cli.StdErr.Contains("Warning: Committed; previous unreferenced ZIP could not be removed:"));
+            }
+            finally { if (Directory.Exists(cliPrevious)) Directory.Delete(cliPrevious); }
         }
         finally { if (Directory.Exists(lockedPrevious)) Directory.Delete(lockedPrevious); }
+
+        // A previous ZIP still referenced by another platform (including case variants on Linux) must not be deleted.
+        var gogManifest = (await BackupManifest.LoadAsync(directory))!;
+        var sharedName = "Shared.zip";
+        var sharedPath = Path.Combine(directory, sharedName);
+        await File.WriteAllTextAsync(sharedPath, "SHARED-GOG");
+        gogManifest.Platforms[GamePlatform.Windows] = gogManifest.Platforms[GamePlatform.Windows] with
+        { ArchiveName = sharedName, ArchiveSize = new FileInfo(sharedPath).Length };
+        gogManifest.Platforms[GamePlatform.Linux] = gogManifest.Platforms[GamePlatform.Windows] with
+        { ArchiveName = sharedName.ToLowerInvariant() };
+        await gogManifest.SaveAsync(directory);
+        var sharedResult = await downloader.RunAsync(game, options with { Force = true });
+        Probe.Check("GOG post-commit cleanup preserves a previous ZIP still referenced by another platform (case-insensitively)",
+            sharedResult.Outcome == DownloadOutcome.Completed && sharedResult.Detail is null
+            && sharedResult.ArchivePath != sharedPath && File.Exists(sharedPath)
+            && await File.ReadAllTextAsync(sharedPath) == "SHARED-GOG");
+
+        // A symlink replacing the previous ZIP before post-commit cleanup becomes a warning, not a failed committed backup.
+        if (!OperatingSystem.IsWindows())
+        {
+            var beforeSymlink = sharedResult.ArchivePath!;
+            var linkTarget = Path.Combine(root, "gog-link-target.txt");
+            await File.WriteAllTextAsync(linkTarget, "KEEP-GOG");
+            var swapped = false;
+            var symlinkProgress = new GameArchiver.Core.InlineProgress<DownloadProgress>(p =>
+            {
+                if (p.Phase != "publish" || swapped) return;
+                File.Delete(beforeSymlink);
+                File.CreateSymbolicLink(beforeSymlink, linkTarget);
+                swapped = true;
+            });
+            var symlinkResult = await downloader.RunAsync(game, options with { Force = true }, symlinkProgress);
+            Probe.Check("GOG treats a symlink at the previous ZIP during post-commit cleanup as a warning and still cleans staging",
+                swapped && symlinkResult.Outcome == DownloadOutcome.Completed && !string.IsNullOrWhiteSpace(symlinkResult.Detail)
+                && File.Exists(symlinkResult.ArchivePath) && await File.ReadAllTextAsync(linkTarget) == "KEEP-GOG"
+                && !Directory.Exists(Path.Combine(options.StagingDirectory, $"{game.LegacyDirectoryName}__windows")));
+            if (File.Exists(beforeSymlink)) File.Delete(beforeSymlink);
+        }
     }
 
     private static async Task SteamPublicationFailureAsync(string root)
@@ -325,9 +386,11 @@ public static class ArchiveSafetyProbes
         // 5. Post-commit cleanup failure on the previous unreferenced ZIP returns Completed with a warning and cleans staging.
         File.Delete(currentPath);
         Directory.CreateDirectory(currentPath);
+        string warningArchive;
         try
         {
             var warningResult = await steam.DownloadAsync("1", options with { Force = true });
+            warningArchive = warningResult.ArchivePath!;
             Probe.Check("Steam reports a warning instead of failing when removing an unreferenced previous ZIP fails after commit",
                 warningResult.Outcome == ArchiveOutcome.Completed && warningResult.ArchivePath != currentPath
                 && File.Exists(warningResult.ArchivePath) && !string.IsNullOrWhiteSpace(warningResult.Detail)
@@ -337,12 +400,97 @@ public static class ArchiveSafetyProbes
                 && !Directory.EnumerateFiles(options.StagingDirectory, "*.state.json").Any());
         }
         finally { if (Directory.Exists(currentPath)) Directory.Delete(currentPath); }
+
+        // 6. Steam --force with Reuse = true reuses cached files from the old ZIP and closes the cache before removing it.
+        var chunksBeforeReuse = fixture.ChunkCalls;
+        var reused = await steam.DownloadAsync("1", options with { Force = true, Reuse = true });
+        Probe.Check("Steam --force with Reuse = true restores cached payloads, publishes under a distinct name, and removes the old ZIP",
+            reused.Outcome == ArchiveOutcome.Completed && reused.Detail is null
+            && fixture.ChunkCalls == chunksBeforeReuse
+            && reused.ArchivePath != warningArchive && File.Exists(reused.ArchivePath) && !File.Exists(warningArchive)
+            && ReadEntry(reused.ArchivePath!, "game.exe") == "REV2"
+            && (await ArchiveMetadata.LoadAsync(directory))!.Platforms[GameOs.Windows].ArchiveName == Path.GetFileName(reused.ArchivePath));
+
+        // 7. Unified CLI must write post-commit cleanup warnings to stderr while exiting 0.
+        var cliPrevious = reused.ArchivePath!;
+        File.Delete(cliPrevious);
+        Directory.CreateDirectory(cliPrevious);
+        string afterCliArchive;
+        try
+        {
+            var cli = await CaptureStdAsync(() => ArchiveCommandLine.RunAsync(
+                ["download", "steam:1", "--out", options.OutputRoot, "--staging", options.StagingDirectory,
+                    "--platform", "windows", "--force", "--no-reuse", "--compression-threads", "1",
+                    "--snapshot", Path.Combine(root, "absent-snapshot.json")],
+                storeFactory: _ => [new SteamStore(fixture)]));
+            afterCliArchive = Path.Combine(directory, (await ArchiveMetadata.LoadAsync(directory))!.Platforms[GameOs.Windows].ArchiveName);
+            Probe.Check("unified CLI writes post-commit cleanup warnings to stderr on Completed downloads",
+                cli.Code == 0 && cli.StdOut.Contains("Completed: steam:1")
+                && cli.StdErr.Contains("Warning: steam:1: Committed; previous unreferenced ZIP could not be removed:"));
+        }
+        finally { if (Directory.Exists(cliPrevious)) Directory.Delete(cliPrevious); }
+
+        // 8. A previous ZIP still referenced by another platform (including case variants on Linux) must not be deleted.
+        var steamMeta = (await ArchiveMetadata.LoadAsync(directory))!;
+        var sharedName = "Shared.zip";
+        var sharedPath = Path.Combine(directory, sharedName);
+        await File.WriteAllTextAsync(sharedPath, "SHARED-STEAM");
+        steamMeta.Platforms[GameOs.Windows] = steamMeta.Platforms[GameOs.Windows] with
+        { ArchiveName = sharedName, ArchiveSize = new FileInfo(sharedPath).Length };
+        steamMeta.Platforms[GameOs.Linux] = steamMeta.Platforms[GameOs.Windows] with
+        { ArchiveName = sharedName.ToLowerInvariant() };
+        await steamMeta.SaveAsync(directory);
+        if (File.Exists(afterCliArchive)) File.Delete(afterCliArchive);
+        var sharedResult = await steam.DownloadAsync("1", options with { Force = true });
+        Probe.Check("Steam post-commit cleanup preserves a previous ZIP still referenced by another platform (case-insensitively)",
+            sharedResult.Outcome == ArchiveOutcome.Completed && sharedResult.Detail is null
+            && sharedResult.ArchivePath != sharedPath && File.Exists(sharedPath)
+            && await File.ReadAllTextAsync(sharedPath) == "SHARED-STEAM");
+
+        // 9. A symlink replacing the previous ZIP before post-commit cleanup becomes a warning, not a failed committed backup.
+        if (!OperatingSystem.IsWindows())
+        {
+            var beforeSymlink = sharedResult.ArchivePath!;
+            var linkTarget = Path.Combine(root, "steam-link-target.txt");
+            await File.WriteAllTextAsync(linkTarget, "KEEP-STEAM");
+            var swapped = false;
+            var symlinkProgress = new InlineProgress<ArchiveProgress>(p =>
+            {
+                if (p.Phase != "publish" || swapped) return;
+                File.Delete(beforeSymlink);
+                File.CreateSymbolicLink(beforeSymlink, linkTarget);
+                swapped = true;
+            });
+            var symlinkResult = await steam.DownloadAsync("1", options with { Force = true }, symlinkProgress);
+            Probe.Check("Steam treats a symlink at the previous ZIP during post-commit cleanup as a warning and still cleans staging",
+                swapped && symlinkResult.Outcome == ArchiveOutcome.Completed && !string.IsNullOrWhiteSpace(symlinkResult.Detail)
+                && File.Exists(symlinkResult.ArchivePath) && await File.ReadAllTextAsync(linkTarget) == "KEEP-STEAM"
+                && !Directory.EnumerateDirectories(options.StagingDirectory).Any()
+                && !Directory.EnumerateFiles(options.StagingDirectory, "*.state.json").Any());
+            if (File.Exists(beforeSymlink)) File.Delete(beforeSymlink);
+        }
+    }
+
+    private static async Task<(int Code, string StdOut, string StdErr)> CaptureStdAsync(Func<Task<int>> action)
+    {
+        var oldOut = Console.Out;
+        var oldErr = Console.Error;
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        try
+        {
+            Console.SetOut(stdout);
+            Console.SetError(stderr);
+            return (await action(), stdout.ToString(), stderr.ToString());
+        }
+        finally { Console.SetOut(oldOut); Console.SetError(oldErr); }
     }
 
     private sealed class SteamPublicationFixture : ISteamSession, ISteamContentSession
     {
         public string Payload = "OLD!";
         public ulong Revision = 1;
+        public int ChunkCalls;
         public Task<IReadOnlyDictionary<uint, string>> GetOwnedGamesAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<uint, string>>(new Dictionary<uint, string> { [1] = "Publication" });
         public Task<IReadOnlySet<uint>> GetOwnedAppIdsAsync(CancellationToken ct) =>
@@ -362,8 +510,11 @@ public static class ArchiveSafetyProbes
             var hash = Convert.ToHexStringLower(SHA1.HashData(bytes));
             return Task.FromResult(new SteamManifest(depot, [new("game.exe", bytes.Length, hash, [new(hash, 0, 0, bytes.Length, bytes.Length)])]));
         }
-        public Task<byte[]> GetChunkAsync(SteamDepotRequest depot, SteamChunk chunk, CancellationToken ct) =>
-            Task.FromResult(Encoding.UTF8.GetBytes(Payload));
+        public Task<byte[]> GetChunkAsync(SteamDepotRequest depot, SteamChunk chunk, CancellationToken ct)
+        {
+            Interlocked.Increment(ref ChunkCalls);
+            return Task.FromResult(Encoding.UTF8.GetBytes(Payload));
+        }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 

@@ -19,11 +19,14 @@ public sealed record PlatformBackup
     /// </summary>
     public int ContentRevision { get; init; }
 
-    public bool RequiresContentRefresh(GamePlatform platform) => platform != GamePlatform.Windows && ContentRevision < 2
+    public bool RequiresContentRefresh(GamePlatform platform, string? gameDirectory = null) =>
+        platform != GamePlatform.Windows && ContentRevision < 2
         || ContentRevision < 1 && Dlcs.Count > 0
         || platform == GamePlatform.Windows && ContentRevision < 3
             && (BuildId.StartsWith("installer-", StringComparison.Ordinal)
-                || Files.Keys.Any(GogSupportLayout.AffectsWindowsBackup));
+                || Files.Keys.Any(GogSupportLayout.AffectsWindowsBackup)
+                || Files.Count == 0 && gameDirectory is not null
+                    && GogSupportLayout.RecordedArchiveHasSupportLayout(gameDirectory, ArchiveName));
 
     public bool HasArchive(string gameDirectory)
     {
@@ -37,7 +40,7 @@ public sealed record PlatformBackup
         BuildId == buildId
         && string.Equals(Language, language, StringComparison.OrdinalIgnoreCase)
         && ContainsDlcs(dlcs)
-        && !RequiresContentRefresh(platform)
+        && !RequiresContentRefresh(platform, gameDirectory)
         && HasArchive(gameDirectory);
 
     public required string BuildId { get; init; }

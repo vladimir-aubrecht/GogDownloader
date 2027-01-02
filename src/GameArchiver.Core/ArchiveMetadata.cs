@@ -171,12 +171,13 @@ public sealed record ArchiveMetadata
             if (!reportedDrm.IsValid) throw new InvalidDataException($"Invalid DRM metadata in {path}");
             var fileMap = v.TryGetProperty("Files", out var files) ? files.EnumerateObject().ToDictionary(f => f.Name,
                 f => new ArchivedFile(Text(f.Value, "Md5"), f.Value.GetProperty("Size").GetInt64(), "md5")) : [];
+            var archiveName = Text(v, "ArchiveName");
             metadata.Platforms[platform] = new()
             {
                 Version = new(build) { Name = Text(v, "VersionName"), Language = Text(v, "Language", "en"), Architecture = "",
                     BuildVariesByLanguage = build.StartsWith("installer-", StringComparison.Ordinal), Dlcs = dlcs,
                     ContentRevision = platform == GameOs.Windows ? 1 : Math.Clamp(contentRevision, 1, 2) },
-                ArchiveName = Text(v, "ArchiveName"), ArchiveSize = v.GetProperty("ArchiveSize").GetInt64(),
+                ArchiveName = archiveName, ArchiveSize = v.GetProperty("ArchiveSize").GetInt64(),
                 InstalledSize = v.GetProperty("InstalledSize").GetInt64(),
                 CompletedAt = v.TryGetProperty("CompletedAt", out var time) ? time.GetDateTimeOffset() : DateTimeOffset.MinValue,
                 ModifiedAt = v.TryGetProperty("ModifiedAt", out var modified) && modified.ValueKind != JsonValueKind.Null ? modified.GetDateTimeOffset() : null,
@@ -184,7 +185,8 @@ public sealed record ArchiveMetadata
                     || oldContent && dlcs.Count > 0
                     || platform == GameOs.Windows && contentRevision < 3
                         && (build.StartsWith("installer-", StringComparison.Ordinal)
-                            || fileMap.Keys.Any(IsWindowsGogSupportLayoutFile)),
+                            || fileMap.Keys.Any(IsWindowsGogSupportLayoutFile)
+                            || fileMap.Count == 0 && RecordedArchiveHasSupportLayout(Path.GetDirectoryName(path)!, archiveName)),
                 RuntimeRequirement = "drm-free", LaunchExecutable = Text(v, "LaunchExecutable"), LaunchParameters = Text(v, "LaunchParameters"),
                 Drm = reportedDrm,
                 SkippedDependencies = v.TryGetProperty("SkippedDependencies", out var skipped) ? skipped.EnumerateArray().Select(d => d.GetString()!).ToList() : [],
@@ -202,6 +204,22 @@ public sealed record ArchiveMetadata
         var fileName = Path.GetFileName(normalized);
         return fileName.StartsWith("goggame-", StringComparison.OrdinalIgnoreCase)
             && fileName.EndsWith(".script", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool RecordedArchiveHasSupportLayout(string directory, string archiveName)
+    {
+        if (string.IsNullOrWhiteSpace(archiveName)) return false;
+        try
+        {
+            var archivePath = ArchivePaths.Within(directory, archiveName);
+            if (!File.Exists(archivePath)) return false;
+            using var zip = System.IO.Compression.ZipFile.OpenRead(archivePath);
+            return zip.Entries.Any(entry => IsWindowsGogSupportLayoutFile(entry.FullName));
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     // Called through ArchiveLease while holding the same lock as downloads and ZIP edits.

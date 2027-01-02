@@ -69,9 +69,20 @@ them. `verify --deep` checks ZIP integrity, not whether a standalone DLC contain
 
 DLC files override base-game files at the same path (including the executable in Factorio:
 Space Age). Per-platform `ContentRevision` in `gamearchiver.json` records these content validation
-rules. Older backups containing DLC, and older Windows installer-based backups, are reported as outdated
-by `diff` and rebuilt once on the next download, even at the same build. Depot backups reuse
-unchanged verified files from the previous ZIP.
+rules. Older backups containing DLC are reported as outdated by `diff` and rebuilt once on the
+next download, even at the same build. Depot backups reuse unchanged verified files from the
+previous ZIP.
+
+Windows backups also materialize GOG support files into the game folder. Galaxy depot downloads
+follow `goggame-*.script` `supportData`, `{app}` `savePath` and `{app}` `setIni` actions, honor
+`osBitness` when it is present, and copy an ungoverned `{supportDir}/app` tree when no script
+directs it. Inno Setup extractions merge the scratch root and `app/`, keep installer bookkeeping
+and innoextract `userdocs` / `userappdata` / `localappdata` trees out of the zip, and apply the
+same `{app}` rules from each product's `__support` directory. Older Windows backups below content
+revision 3 rebuild once on the next download when they came from an Inno installer, when the
+recorded `Files` map lists `gog-support/` or `goggame-*.script`, or when `Files` is empty and the
+recorded zip still contains those entries. Unaffected Windows depot backups without support files
+or scripts stay current.
 
 ## Resume and content validation
 
@@ -112,7 +123,8 @@ Archives preserve ordinary Unix rwx permissions from Linux installers and execut
 GOG and Steam depots, even when downloading on Windows. Dereferenced links inherit the target's
 permissions; archive edits retain permissions on replaced files and their backups. Older Linux/macOS
 backups are rebuilt once on the next download (`ContentRevision: 2`), reusing verified depot files
-where possible. Existing Windows revision-1 backups do not need a permissions rebuild.
+where possible. Windows permission modes did not need that rebuild; content revision 3 is the
+Windows support-layout and Inno extraction refresh described above.
 
 ## Commands
 

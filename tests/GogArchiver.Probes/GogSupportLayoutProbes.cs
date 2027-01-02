@@ -18,13 +18,14 @@ public static class GogSupportLayoutProbes
         await CheckDosboxWildcardAndRefreshAsync();
         await CheckNestedAppSupportLayoutAndRefreshAsync();
         await CheckUnaffectedWindowsBackupAsync();
+        await CheckEmptyFilesRefreshAsync();
         if (!OperatingSystem.IsWindows())
             await CheckInnoExtractorLayoutsAsync();
     }
 
     private static async Task CheckDirectScriptSemanticsAsync()
     {
-        Probe.Group("GOG install script actions (supportData, savePath, wildcards) and safe fallback");
+        Probe.Group("GOG install script actions (supportData, savePath, setIni, osBitness, wildcards) and safe fallback");
         var root = Probe.ScratchDirectory();
         try
         {
@@ -237,6 +238,102 @@ public static class GogSupportLayoutProbes
                 && !File.Exists(Path.Combine(fallbackStage, "config.ini"))
                 && !File.Exists(Path.Combine(fallbackStage, "regions.dat"))
                 && !File.Exists(Path.Combine(fallbackStage, "readme.txt")));
+
+            // 5. Numeric productId, osBitness, and {app} setIni after the support copy.
+            var numericStage = Path.Combine(root, "numeric-stage");
+            var numericSupport = Path.Combine(numericStage, "gog-support", "88");
+            Directory.CreateDirectory(Path.Combine(numericSupport, "app"));
+            File.WriteAllText(Path.Combine(numericSupport, "app", "game.ini"), "[game]\r\npath=TEMPLATE\r\n");
+            File.WriteAllText(Path.Combine(numericSupport, "app", "x64.cfg"), "BITS64");
+            File.WriteAllText(Path.Combine(numericSupport, "app", "x86.cfg"), "BITS32");
+            File.WriteAllText(Path.Combine(numericStage, "goggame-88.script"), """
+                {
+                  "productId": 88,
+                  "actions": [
+                    {
+                      "name": "Copy ini",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "supportData",
+                        "arguments": {
+                          "source": "{supportDir}/app/game.ini",
+                          "target": "{app}/game.ini",
+                          "type": "file",
+                          "overwrite": true
+                        }
+                      }
+                    },
+                    {
+                      "name": "Copy 64-bit cfg",
+                      "languages": ["*"],
+                      "osBitness": ["64"],
+                      "install": {
+                        "action": "supportData",
+                        "arguments": {
+                          "source": "{supportDir}/app/x64.cfg",
+                          "target": "{app}/bits.cfg",
+                          "type": "file",
+                          "overwrite": false
+                        }
+                      }
+                    },
+                    {
+                      "name": "Copy 32-bit cfg",
+                      "languages": ["*"],
+                      "osBitness": ["32"],
+                      "install": {
+                        "action": "supportData",
+                        "arguments": {
+                          "source": "{supportDir}/app/x86.cfg",
+                          "target": "{app}/bits.cfg",
+                          "type": "file",
+                          "overwrite": false
+                        }
+                      }
+                    },
+                    {
+                      "name": "Write install path",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "setIni",
+                        "arguments": {
+                          "filename": "{app}\\game.ini",
+                          "section": "game",
+                          "keyName": "path",
+                          "keyValue": "{app}",
+                          "utf8": false
+                        }
+                      }
+                    },
+                    {
+                      "name": "Skip Documents ini",
+                      "languages": ["*"],
+                      "install": {
+                        "action": "setIni",
+                        "arguments": {
+                          "filename": "{userdocs}\\game.ini",
+                          "section": "game",
+                          "keyName": "path",
+                          "keyValue": "{userdocs}",
+                          "utf8": false
+                        }
+                      }
+                    }
+                  ]
+                }
+                """);
+
+            await GogSupportLayout.ApplyDepotSupportAsync(numericStage, "en", "88", default);
+            var expectedBits = Environment.Is64BitOperatingSystem ? "BITS64" : "BITS32";
+            Probe.Check("numeric productId still selects gog-support/{id} and copies the matching osBitness file",
+                File.Exists(Path.Combine(numericStage, "game.ini"))
+                && File.ReadAllText(Path.Combine(numericStage, "bits.cfg")) == expectedBits);
+            Probe.Check("{app} setIni runs after the support copy and writes a portable path",
+                File.ReadAllText(Path.Combine(numericStage, "game.ini")).Contains("path=.", StringComparison.Ordinal)
+                && !File.ReadAllText(Path.Combine(numericStage, "game.ini")).Contains("TEMPLATE", StringComparison.Ordinal));
+            Probe.Check("setIni targeting {userdocs} does not invent an {app} edit",
+                File.ReadAllText(Path.Combine(numericStage, "game.ini")).Contains("path=.", StringComparison.Ordinal)
+                && !File.ReadAllText(Path.Combine(numericStage, "game.ini")).Contains("userdocs", StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
@@ -246,7 +343,7 @@ public static class GogSupportLayoutProbes
 
     private static async Task CheckDosboxWildcardAndRefreshAsync()
     {
-        Probe.Group("Galaxy depot DOSBox layout (wildcard save/*, savePath) and automatic refresh of stale archives");
+        Probe.Group("Synthetic Galaxy DOSBox layout (wildcard save/*, savePath) and automatic refresh of stale archives");
         var root = Probe.ScratchDirectory();
         try
         {
@@ -255,9 +352,9 @@ public static class GogSupportLayoutProbes
             var downloader = new GameDownloader(new(http), new(http, http, new(0)), http);
             var game = new LibraryEntry
             {
-                Id = 1207658934,
-                Slug = "dungeon_keeper_gold",
-                Title = "Dungeon Keeper Gold",
+                Id = 9001001,
+                Slug = "synthetic_dosbox",
+                Title = "Synthetic DOSBox Layout",
                 Platforms = new()
                 {
                     [GamePlatform.Windows] = new()
@@ -307,7 +404,7 @@ public static class GogSupportLayoutProbes
                 Probe.Check("{userappdata} supportData target is not copied to archive root",
                     zip.GetEntry("config.ini") is null);
                 Probe.Check("non-{app} support files remain preserved under gog-support",
-                    ReadEntry(zip, "gog-support/1207658934/appdata/config.ini") == "[UserAppData]");
+                    ReadEntry(zip, "gog-support/9001001/appdata/config.ini") == "[UserAppData]");
                 Probe.Check("start.bat is generated alongside materialized configs",
                     zip.GetEntry("start.bat") is not null);
             }
@@ -463,8 +560,87 @@ public static class GogSupportLayoutProbes
             var manifest = (await BackupManifest.LoadAsync(gameDir))!;
             var common = (await ArchiveMetadata.LoadAsync(gameDir))!;
             Probe.Check("revision-2 Windows depot without gog-support or script needs no rebuild",
-                !manifest.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows)
+                !manifest.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows, gameDir)
                 && !common.Platforms[GameOs.Windows].NeedsRefresh);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task CheckEmptyFilesRefreshAsync()
+    {
+        Probe.Group("Empty Files map still refreshes when the recorded zip has support layout files");
+        var root = Probe.ScratchDirectory();
+        try
+        {
+            var supportDir = Path.Combine(root, "stranded");
+            Directory.CreateDirectory(supportDir);
+            var supportZip = Path.Combine(supportDir, "game.zip");
+            using (var zip = ZipFile.Open(supportZip, ZipArchiveMode.Create))
+            {
+                zip.CreateEntry("game.exe");
+                zip.CreateEntry("gog-support/77/app/game.cfg");
+            }
+
+            await new BackupManifest
+            {
+                GameId = 9002,
+                Slug = "stranded",
+                Title = "Stranded Support",
+                Platforms = new()
+                {
+                    [GamePlatform.Windows] = new()
+                    {
+                        ContentRevision = 2,
+                        BuildId = "b9002",
+                        Language = "en",
+                        ArchiveName = "game.zip",
+                        ArchiveSize = new FileInfo(supportZip).Length,
+                        InstalledSize = 1,
+                        Files = [],
+                    },
+                },
+            }.SaveAsync(supportDir);
+
+            var stranded = (await BackupManifest.LoadAsync(supportDir))!;
+            var strandedCommon = (await ArchiveMetadata.LoadAsync(supportDir))!;
+            Probe.Check("empty Files still refreshes when the recorded zip contains gog-support",
+                stranded.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows, supportDir)
+                && strandedCommon.Platforms[GameOs.Windows].NeedsRefresh);
+
+            var plainDir = Path.Combine(root, "plain_empty");
+            Directory.CreateDirectory(plainDir);
+            var plainZip = Path.Combine(plainDir, "game.zip");
+            using (var zip = ZipFile.Open(plainZip, ZipArchiveMode.Create))
+                zip.CreateEntry("game.exe");
+
+            await new BackupManifest
+            {
+                GameId = 9003,
+                Slug = "plain_empty",
+                Title = "Plain Empty Files",
+                Platforms = new()
+                {
+                    [GamePlatform.Windows] = new()
+                    {
+                        ContentRevision = 2,
+                        BuildId = "b9003",
+                        Language = "en",
+                        ArchiveName = "game.zip",
+                        ArchiveSize = new FileInfo(plainZip).Length,
+                        InstalledSize = 1,
+                        Files = [],
+                    },
+                },
+            }.SaveAsync(plainDir);
+
+            var plain = (await BackupManifest.LoadAsync(plainDir))!;
+            var plainCommon = (await ArchiveMetadata.LoadAsync(plainDir))!;
+            Probe.Check("empty Files does not refresh a recorded zip without support files or scripts",
+                !plain.Platforms[GamePlatform.Windows].RequiresContentRefresh(GamePlatform.Windows, plainDir)
+                && !plainCommon.Platforms[GameOs.Windows].NeedsRefresh);
         }
         finally
         {
@@ -491,9 +667,10 @@ public static class GogSupportLayoutProbes
             await ScriptAsync(executable, """
                 mkdir -p "$6/Data" "$6/app/DATA/SAVEGAME" "$6/__support/app" "$6/__support/save/data" "$6/__support/appdata"
                 mkdir -p "$6/__redist/ISI" "$6/commonappdata/GOG" "$6/tmp"
+                mkdir -p "$6/userdocs/MyGame" "$6/userappdata/GOG" "$6/localappdata/Temp" "$6/app/userdocs"
                 printf 'REAL_GAME' > "$6/KEEPER.EXE"
                 printf 'DATA_BYTES' > "$6/Data/levels.dat"
-                printf 'ICO' > "$6/app/goggame-1207658934.ico"
+                printf 'ICO' > "$6/app/goggame-9001001.ico"
                 printf 'STALE_EXE' > "$6/app/KEEPER.EXE"
                 printf 'mount d game.inst' > "$6/__support/app/dosboxDK.conf"
                 printf 'INSTALL_PATH=d:\keeper\' > "$6/__support/save/keeper.cfg"
@@ -502,9 +679,13 @@ public static class GogSupportLayoutProbes
                 printf 'REDIST' > "$6/__redist/ISI/scriptinterpreter.exe"
                 printf 'UNINST' > "$6/commonappdata/GOG/uninstall.dll"
                 printf 'TMP' > "$6/tmp/temp.bin"
-                cat > "$6/goggame-1207658934.script" <<'JSON'
+                printf 'DOCS' > "$6/userdocs/MyGame/save.dat"
+                printf 'APPDATA' > "$6/userappdata/GOG/config.ini"
+                printf 'LOCAL' > "$6/localappdata/Temp/cache.bin"
+                printf 'APPDOCS' > "$6/app/userdocs/note.txt"
+                cat > "$6/goggame-9001001.script" <<'JSON'
                 {
-                  "productId": "1207658934",
+                  "productId": "9001001",
                   "actions": [
                     {
                       "name": "Create cloud_saves",
@@ -567,7 +748,7 @@ public static class GogSupportLayoutProbes
                 && File.ReadAllText(Path.Combine(stage, "KEEPER.EXE")) == "REAL_GAME"
                 && File.ReadAllText(Path.Combine(stage, "Data", "levels.dat")) == "DATA_BYTES");
             Probe.Check("Galaxy-format Inno: scratch/app files and empty subdirs merge without case duplicates",
-                File.Exists(Path.Combine(stage, "goggame-1207658934.ico"))
+                File.Exists(Path.Combine(stage, "goggame-9001001.ico"))
                 && Directory.Exists(Path.Combine(stage, "Data", "SAVEGAME"))
                 && !Directory.Exists(Path.Combine(stage, "DATA")));
             Probe.Check("Galaxy-format Inno: supportData wildcard and savePath populate game root",
@@ -581,6 +762,10 @@ public static class GogSupportLayoutProbes
                 && !Directory.Exists(Path.Combine(stage, "__redist"))
                 && !Directory.Exists(Path.Combine(stage, "commonappdata"))
                 && !Directory.Exists(Path.Combine(stage, "tmp")));
+            Probe.Check("Galaxy-format Inno: userdocs, userappdata and localappdata stay out of staging",
+                !Directory.Exists(Path.Combine(stage, "userdocs"))
+                && !Directory.Exists(Path.Combine(stage, "userappdata"))
+                && !Directory.Exists(Path.Combine(stage, "localappdata")));
 
             // 2. Classic Inno Setup installer with scratch/app/__support/app and undirected __support/save (no script).
             await ScriptAsync(executable, """
@@ -625,6 +810,52 @@ public static class GogSupportLayoutProbes
                 && File.ReadAllText(Path.Combine(stage, "game.cfg")) == "FLAT_CFG"
                 && !Directory.Exists(Path.Combine(stage, "__support"))
                 && !Directory.Exists(Path.Combine(stage, "__redist")));
+
+            // 5. Two products and two __support trees must not apply one product's script to the other.
+            await ScriptAsync(executable, """
+                mkdir -p "$6/__support/app" "$6/app/__support/app"
+                printf 'BASE' > "$6/game.exe"
+                printf 'BASECFG' > "$6/__support/app/base.cfg"
+                printf 'DLCCFG' > "$6/app/__support/app/dlc.cfg"
+                cat > "$6/goggame-11.script" <<'JSON'
+                {
+                  "productId": 11,
+                  "actions": [{
+                    "languages": ["*"],
+                    "install": {
+                      "action": "supportData",
+                      "arguments": {
+                        "source": "{supportDir}/app",
+                        "target": "{app}/from11",
+                        "type": "folder",
+                        "overwrite": true
+                      }
+                    }
+                  }]
+                }
+                JSON
+                cat > "$6/goggame-22.script" <<'JSON'
+                {
+                  "productId": "22",
+                  "actions": [{
+                    "languages": ["*"],
+                    "install": {
+                      "action": "supportData",
+                      "arguments": {
+                        "source": "{supportDir}/app",
+                        "target": "{app}/from22",
+                        "type": "folder",
+                        "overwrite": true
+                      }
+                    }
+                  }]
+                }
+                JSON
+                """);
+            await InnoSetupExtractor.ExtractAsync("setup.exe", stage, scratch, default);
+            Probe.Check("Inno support application does not apply one product script to another product tree",
+                !Directory.Exists(Path.Combine(stage, "from11"))
+                && !Directory.Exists(Path.Combine(stage, "from22")));
         }
         finally
         {
@@ -680,7 +911,7 @@ public static class GogSupportLayoutProbes
 
         private const string ScriptJson = """
             {
-              "productId": "1207658934",
+              "productId": "9001001",
               "actions": [
                 {
                   "name": "Create cloud saves dir",
@@ -815,18 +1046,18 @@ public static class GogSupportLayoutProbes
             if (path == "/user/data/games")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent(JsonSerializer.Serialize(new { owned = new[] { 1207658934 } }), Encoding.UTF8, "application/json"),
+                    Content = new StringContent(JsonSerializer.Serialize(new { owned = new[] { 9001001 } }), Encoding.UTF8, "application/json"),
                 });
 
             if (path == "/repository")
                 return Task.FromResult(ZlibJson(new
                 {
-                    baseProductId = "1207658934",
-                    products = new[] { new { productId = "1207658934", name = "Dungeon Keeper Gold" } },
+                    baseProductId = "9001001",
+                    products = new[] { new { productId = "9001001", name = "Synthetic DOSBox Layout" } },
                     depots = new object[]
                     {
-                        new { productId = "1207658934", languages = new[] { "*" }, manifest = "base-manifest", size = 100L, compressedSize = 100L },
-                        new { productId = "1207658934", languages = new[] { "*" }, manifest = "support-manifest", size = 100L, compressedSize = 100L },
+                        new { productId = "9001001", languages = new[] { "*" }, manifest = "base-manifest", size = 100L, compressedSize = 100L },
+                        new { productId = "9001001", languages = new[] { "*" }, manifest = "support-manifest", size = 100L, compressedSize = 100L },
                     },
                 }));
 
@@ -841,8 +1072,8 @@ public static class GogSupportLayoutProbes
                             FileItem("DATA/LEVELS.DAT", "LEVEL_DATA", support: false),
                             FileItem("SOUND/SFX.DAT", "SFX_DATA", support: false),
                             FileItem("OVERRIDE.INI", "OLD_OVERRIDE", support: false),
-                            FileItem("goggame-1207658934.info", InfoJson, support: false),
-                            FileItem("goggame-1207658934.script", ScriptJson, support: false),
+                            FileItem("goggame-9001001.info", InfoJson, support: false),
+                            FileItem("goggame-9001001.script", ScriptJson, support: false),
                         },
                     },
                 }));

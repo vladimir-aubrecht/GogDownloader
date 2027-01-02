@@ -1,4 +1,7 @@
+using System.Globalization;
+using System.IO.Compression;
 using System.IO.Enumeration;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GameArchiver.Core;
@@ -8,8 +11,8 @@ namespace GogArchiver.Core.Download;
 
 /// <summary>
 /// Materializes GOG support files and `{app}` save directories into the portable game root
-/// (`{app}`), following `goggame-*.script` `supportData` and `savePath` instructions and falling
-/// back to ungoverned `{supportDir}/app` when no script directs it.
+/// (`{app}`), following `goggame-*.script` `supportData`, `savePath` and `{app}` `setIni`
+/// instructions and falling back to ungoverned `{supportDir}/app` when no script directs it.
 ///
 /// Both GOG Windows sources separate runtime config and initial writable files from the main game
 /// files: Galaxy depots tag them as `support` (staged under `gog-support/{productId}/`), and
@@ -42,7 +45,27 @@ internal static class GogSupportLayout
     }
 
     /// <summary>
-    /// Applies `goggame-*.script` `supportData` and `savePath` actions targeting `{app}` for a
+    /// Inspects the metadata-recorded archive for support files or install scripts. Used only
+    /// when the recorded `Files` map is empty, so a hand-edited inventory cannot be overridden
+    /// by zip contents and a missing `Files` map still notices stranded support files.
+    /// </summary>
+    internal static bool RecordedArchiveHasSupportLayout(string gameDirectory, string archiveName)
+    {
+        try
+        {
+            var path = ArchivePaths.Within(gameDirectory, archiveName);
+            if (!File.Exists(path)) return false;
+            using var zip = ZipFile.OpenRead(path);
+            return zip.Entries.Any(entry => AffectsWindowsBackup(entry.FullName));
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Applies `goggame-*.script` `supportData`, `savePath` and `{app}` `setIni` actions for a
     /// Galaxy depot download. Source files stay under `gog-support/{productId}/` so non-`{app}`
     /// files (such as `{userappdata}` / `{userdocs}` configs) and `ArchiveCache` reuse remain intact.
     /// </summary>
@@ -51,6 +74,7 @@ internal static class GogSupportLayout
     {
         var supportRoot = Path.Combine(staging, SupportSubdirectory);
         var governedByProduct = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var loaded = new List<(GogInstallScript Script, string? SupportDirectory, string? ProductId)>();
 
         foreach (var scriptPath in FindScripts(staging, primaryProductId))
         {
@@ -67,28 +91,34 @@ internal static class GogSupportLayout
                     supportDirectory = candidate;
             }
 
+            loaded.Add((script, supportDirectory, productId));
             var governed = productId is null
                 ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 : GetOrCreateSet(governedByProduct, productId);
-            await ApplyScriptAsync(script, staging, supportDirectory, language, governed, ct);
+            await ApplyScriptAsync(script, staging, supportDirectory, language, governed, ScriptPass.Copies, ct);
         }
 
-        if (!Directory.Exists(supportRoot) || IsReparsePoint(supportRoot)) return;
-
-        foreach (var productDirectory in Directory.EnumerateDirectories(supportRoot)
-                     .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase))
+        if (Directory.Exists(supportRoot) && !IsReparsePoint(supportRoot))
         {
-            ct.ThrowIfCancellationRequested();
-            if (IsReparsePoint(productDirectory)) continue;
-            var productId = Path.GetFileName(productDirectory);
-            governedByProduct.TryGetValue(productId, out var governed);
-            await ApplyFallbackSubdirectoriesAsync(productDirectory, staging, governed, ct);
+            foreach (var productDirectory in Directory.EnumerateDirectories(supportRoot)
+                         .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (IsReparsePoint(productDirectory)) continue;
+                var productId = Path.GetFileName(productDirectory);
+                governedByProduct.TryGetValue(productId, out var governed);
+                await ApplyFallbackSubdirectoriesAsync(productDirectory, staging, governed, ct);
+            }
         }
+
+        foreach (var (script, supportDirectory, _) in loaded)
+            await ApplyScriptAsync(script, staging, supportDirectory, language, governedSubdirs: null, ScriptPass.SetIni, ct);
     }
 
     /// <summary>
-    /// Applies `goggame-*.script` `supportData` and `savePath` actions targeting `{app}` for an
-    /// Inno Setup extraction, reading `{supportDir}` from each extracted `__support` directory.
+    /// Applies `goggame-*.script` `supportData`, `savePath` and `{app}` `setIni` actions for an
+    /// Inno Setup extraction, reading `{supportDir}` from the `__support` directory that belongs
+    /// to the same product id.
     /// </summary>
     internal static async Task ApplyInnoSupportAsync(
         string staging, IReadOnlyList<string> supportDirectories, string language, CancellationToken ct)
@@ -96,36 +126,70 @@ internal static class GogSupportLayout
         var existingSupportDirs = supportDirectories
             .Where(d => Directory.Exists(d) && !IsReparsePoint(d))
             .ToList();
-        var scripts = FindScripts(staging, primaryProductId: null);
-        var governed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (existingSupportDirs.Count == 0)
-        {
-            foreach (var scriptPath in scripts)
-            {
-                ct.ThrowIfCancellationRequested();
-                var script = await TryReadScriptAsync(scriptPath, ct);
-                if (script is not null)
-                    await ApplyScriptAsync(script, staging, supportDirectory: null, language, governed, ct);
-            }
-            return;
-        }
-
-        foreach (var supportDirectory in existingSupportDirs)
-        {
-            foreach (var scriptPath in scripts)
-            {
-                ct.ThrowIfCancellationRequested();
-                var script = await TryReadScriptAsync(scriptPath, ct);
-                if (script is null) continue;
-                await ApplyScriptAsync(script, staging, supportDirectory, language, governed, ct);
-            }
-        }
-
-        foreach (var supportDirectory in existingSupportDirs)
+        var loaded = new List<(GogInstallScript Script, string ScriptPath, string? ProductId)>();
+        foreach (var scriptPath in FindScripts(staging, primaryProductId: null))
         {
             ct.ThrowIfCancellationRequested();
-            await ApplyFallbackSubdirectoriesAsync(supportDirectory, staging, governed, ct);
+            var script = await TryReadScriptAsync(scriptPath, ct);
+            if (script is null) continue;
+            loaded.Add((script, scriptPath, ResolveProductId(script, scriptPath)));
+        }
+
+        var productIds = loaded.Select(s => s.ProductId).Where(id => id is not null).Cast<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var supportByProduct = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var unownedSupport = new List<string>();
+        foreach (var supportDirectory in existingSupportDirs)
+        {
+            var owner = InferInnoSupportProduct(supportDirectory, productIds);
+            if (owner is null) unownedSupport.Add(supportDirectory);
+            else GetOrCreateList(supportByProduct, owner).Add(supportDirectory);
+        }
+
+        var governedByProduct = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (script, _, productId) in loaded)
+        {
+            var dirs = productId is not null && supportByProduct.TryGetValue(productId, out var owned)
+                ? owned
+                : [];
+            var governed = productId is null
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                : GetOrCreateSet(governedByProduct, productId);
+
+            if (dirs.Count == 0)
+            {
+                await ApplyScriptAsync(script, staging, supportDirectory: null, language, governed, ScriptPass.Copies, ct);
+                continue;
+            }
+
+            foreach (var supportDirectory in dirs)
+                await ApplyScriptAsync(script, staging, supportDirectory, language, governed, ScriptPass.Copies, ct);
+        }
+
+        foreach (var (productId, dirs) in supportByProduct)
+        {
+            governedByProduct.TryGetValue(productId, out var governed);
+            foreach (var supportDirectory in dirs)
+                await ApplyFallbackSubdirectoriesAsync(supportDirectory, staging, governed, ct);
+        }
+
+        foreach (var supportDirectory in unownedSupport)
+            await ApplyFallbackSubdirectoriesAsync(supportDirectory, staging, governed: null, ct);
+
+        foreach (var (script, _, productId) in loaded)
+        {
+            var dirs = productId is not null && supportByProduct.TryGetValue(productId, out var owned)
+                ? owned
+                : [];
+            if (dirs.Count == 0)
+            {
+                await ApplyScriptAsync(script, staging, supportDirectory: null, language, governedSubdirs: null, ScriptPass.SetIni, ct);
+                continue;
+            }
+
+            foreach (var supportDirectory in dirs)
+                await ApplyScriptAsync(script, staging, supportDirectory, language, governedSubdirs: null, ScriptPass.SetIni, ct);
         }
     }
 
@@ -213,12 +277,15 @@ internal static class GogSupportLayout
         }
     }
 
+    private enum ScriptPass { Copies, SetIni }
+
     private static async Task ApplyScriptAsync(
         GogInstallScript script,
         string staging,
         string? supportDirectory,
         string language,
-        HashSet<string> governedSubdirs,
+        HashSet<string>? governedSubdirs,
+        ScriptPass pass,
         CancellationToken ct)
     {
         if (script.Actions is null) return;
@@ -230,9 +297,30 @@ internal static class GogSupportLayout
             if (install is null || install.Arguments is null) continue;
 
             var args = install.Arguments;
+            if (string.Equals(install.Action, "supportData", StringComparison.OrdinalIgnoreCase)
+                && governedSubdirs is not null
+                && supportDirectory is not null
+                && !string.IsNullOrWhiteSpace(args.Source)
+                && TryParsePlaceholder(args.Source, SupportDirPlaceholder, out var sourceCheck, out _))
+            {
+                if (sourceCheck.Length == 0 || HasWildcard(sourceCheck[0]))
+                    governedSubdirs.Add(AllSubdirsMarker);
+                else
+                    governedSubdirs.Add(sourceCheck[0]);
+            }
+
+            if (!MatchesLanguage(action.Languages, language) || !MatchesOsBitness(action.OsBitness))
+                continue;
+
+            if (pass == ScriptPass.SetIni)
+            {
+                if (string.Equals(install.Action, "setIni", StringComparison.OrdinalIgnoreCase))
+                    ApplySetIni(staging, args);
+                continue;
+            }
+
             if (string.Equals(install.Action, "savePath", StringComparison.OrdinalIgnoreCase))
             {
-                if (!MatchesLanguage(action.Languages, language)) continue;
                 var rawPath = FirstNonBlank(args.SavePath, args.Target, args.Path);
                 if (!string.IsNullOrWhiteSpace(rawPath)
                     && !string.Equals(args.Type?.Trim(), "file", StringComparison.OrdinalIgnoreCase)
@@ -243,20 +331,6 @@ internal static class GogSupportLayout
             }
 
             if (!string.Equals(install.Action, "supportData", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            // Record which {supportDir} subtrees the script governs across all languages and
-            // targets so fallback never duplicates or overrides script-directed support files.
-            if (!string.IsNullOrWhiteSpace(args.Source)
-                && TryParsePlaceholder(args.Source, SupportDirPlaceholder, out var sourceCheck, out _))
-            {
-                if (sourceCheck.Length == 0 || HasWildcard(sourceCheck[0]))
-                    governedSubdirs.Add(AllSubdirsMarker);
-                else
-                    governedSubdirs.Add(sourceCheck[0]);
-            }
-
-            if (!MatchesLanguage(action.Languages, language))
                 continue;
 
             if (string.IsNullOrWhiteSpace(args.Target)
@@ -311,6 +385,124 @@ internal static class GogSupportLayout
                 await CopyFileIntoTargetAsync(sourcePath, staging, fileSegments, overwrite, ct);
             }
         }
+    }
+
+    private static void ApplySetIni(string staging, GogSupportDataArguments args)
+    {
+        var filename = FirstNonBlank(args.Filename, args.Path, args.Target);
+        var section = args.Section?.Trim();
+        var key = FirstNonBlank(args.KeyName, args.Key);
+        var value = args.KeyValue ?? args.Value;
+        if (string.IsNullOrWhiteSpace(filename) || string.IsNullOrWhiteSpace(section)
+            || string.IsNullOrWhiteSpace(key) || value is null)
+            return;
+
+        if (!TryParsePlaceholder(filename, AppPlaceholder, out var segments, out var trailing)
+            || segments.Length == 0 || trailing || segments.Any(HasWildcard))
+            return;
+
+        if (!TryExpandPortableValue(value, out var expanded))
+            return;
+
+        if (!TryResolveExistingPath(staging, segments, out var iniPath)
+            || !File.Exists(iniPath) || IsReparsePoint(iniPath))
+            return;
+
+        var utf8 = ReadBool(args.Utf8);
+        var encoding = utf8 ? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false) : Encoding.Latin1;
+        string text;
+        try { text = File.ReadAllText(iniPath, encoding); }
+        catch (IOException) { return; }
+
+        var updated = SetIniValue(text, section, key, expanded);
+        var temp = iniPath + $".{Guid.NewGuid():N}.tmp";
+        var committed = false;
+        try
+        {
+            File.WriteAllText(temp, updated, encoding);
+            File.Move(temp, iniPath, overwrite: true);
+            committed = true;
+        }
+        catch (IOException)
+        {
+        }
+        finally
+        {
+            if (!committed && File.Exists(temp))
+                try { File.Delete(temp); } catch (IOException) { }
+        }
+    }
+
+    /// <summary>
+    /// Portable archives have no stable install path, so `{app}` in an INI value becomes `.`.
+    /// Values that still name `{userdocs}` or another unresolved placeholder are left unchanged.
+    /// </summary>
+    private static bool TryExpandPortableValue(string raw, out string expanded)
+    {
+        expanded = raw;
+        var value = raw;
+        var index = 0;
+        while (index < value.Length)
+        {
+            var start = value.IndexOf(AppPlaceholder, index, StringComparison.OrdinalIgnoreCase);
+            if (start < 0) break;
+            var after = start + AppPlaceholder.Length;
+            var replacement = ".";
+            if (after < value.Length && value[after] is '/' or '\\')
+                replacement = ".";
+            value = value[..start] + replacement + value[after..];
+            index = start + replacement.Length;
+        }
+
+        if (value.Contains('{') || value.Contains('}')) return false;
+        expanded = value.Replace('/', '\\');
+        return true;
+    }
+
+    private static string SetIniValue(string text, string section, string key, string value)
+    {
+        var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n"
+            : text.Contains('\n') ? "\n" : "\r\n";
+        var lines = text.Length == 0 ? [] : text.Replace("\r\n", "\n").Split('\n').ToList();
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+
+        var header = "[" + section + "]";
+        var start = lines.FindIndex(line => line.Trim().Equals(header, StringComparison.OrdinalIgnoreCase));
+        if (start < 0)
+        {
+            if (lines.Count > 0 && lines[^1].Length > 0) lines.Add("");
+            lines.Add(header);
+            lines.Add(key + "=" + value);
+            return string.Join(newline, lines) + newline;
+        }
+
+        var end = lines.Count;
+        for (var i = start + 1; i < lines.Count; i++)
+        {
+            if (lines[i].TrimStart().StartsWith('['))
+            {
+                end = i;
+                break;
+            }
+        }
+
+        for (var i = start + 1; i < end; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith(';') || trimmed.StartsWith('#')) continue;
+            var split = trimmed.IndexOf('=');
+            if (split <= 0) continue;
+            if (trimmed[..split].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                lines[i] = key + "=" + value;
+                return string.Join(newline, lines) + newline;
+            }
+        }
+
+        var insert = end;
+        while (insert > start + 1 && lines[insert - 1].Trim().Length == 0) insert--;
+        lines.Insert(insert, key + "=" + value);
+        return string.Join(newline, lines) + newline;
     }
 
     private static async Task ApplyWildcardCopyAsync(
@@ -532,6 +724,36 @@ internal static class GogSupportLayout
         return false;
     }
 
+    private static bool MatchesOsBitness(JsonElement? osBitness)
+    {
+        if (osBitness is not { } value || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            return true;
+
+        var host = Environment.Is64BitOperatingSystem ? "64" : "32";
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => MatchesOsBitnessToken(value.GetString(), host),
+            JsonValueKind.Number => MatchesOsBitnessToken(value.GetRawText(), host),
+            JsonValueKind.Array => value.GetArrayLength() == 0
+                || value.EnumerateArray().Any(item => item.ValueKind switch
+                {
+                    JsonValueKind.String => MatchesOsBitnessToken(item.GetString(), host),
+                    JsonValueKind.Number => MatchesOsBitnessToken(item.GetRawText(), host),
+                    _ => false,
+                }),
+            _ => true,
+        };
+    }
+
+    private static bool MatchesOsBitnessToken(string? token, string host)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        var trimmed = token.Trim();
+        return trimmed == "*"
+            || trimmed.Equals(host, StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals(host + "bit", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool TryParsePlaceholder(
         string raw, string placeholder, out string[] segments, out bool trailingSeparator)
     {
@@ -584,6 +806,24 @@ internal static class GogSupportLayout
         if (!map.TryGetValue(key, out var set))
             map[key] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         return set;
+    }
+
+    private static List<string> GetOrCreateList(Dictionary<string, List<string>> map, string key)
+    {
+        if (!map.TryGetValue(key, out var list))
+            map[key] = list = [];
+        return list;
+    }
+
+    private static string? InferInnoSupportProduct(string supportDirectory, IReadOnlyList<string> productIds)
+    {
+        var segments = Path.GetFullPath(supportDirectory)
+            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        foreach (var productId in productIds)
+            if (segments.Any(segment => segment.Equals(productId, StringComparison.OrdinalIgnoreCase)))
+                return productId;
+
+        return productIds.Count == 1 ? productIds[0] : null;
     }
 
     private static List<string> FindScripts(string staging, string? primaryProductId)
@@ -668,15 +908,36 @@ internal static class GogSupportLayout
         return false;
     }
 
+    private sealed class ProductIdConverter : JsonConverter<string?>
+    {
+        public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            reader.TokenType switch
+            {
+                JsonTokenType.String => reader.GetString(),
+                JsonTokenType.Number when reader.TryGetInt64(out var id) => id.ToString(CultureInfo.InvariantCulture),
+                JsonTokenType.Null => null,
+                _ => throw new JsonException("productId must be a string or number."),
+            };
+
+        public override void Write(Utf8JsonWriter writer, string? value, JsonSerializerOptions options)
+        {
+            if (value is null) writer.WriteNullValue();
+            else writer.WriteStringValue(value);
+        }
+    }
+
     private sealed record GogInstallScript
     {
-        [JsonPropertyName("productId")] public string? ProductId { get; init; }
+        [JsonPropertyName("productId")]
+        [JsonConverter(typeof(ProductIdConverter))]
+        public string? ProductId { get; init; }
         [JsonPropertyName("actions")] public List<GogScriptAction>? Actions { get; init; }
     }
 
     private sealed record GogScriptAction
     {
         [JsonPropertyName("languages")] public List<string>? Languages { get; init; }
+        [JsonPropertyName("osBitness")] public JsonElement? OsBitness { get; init; }
         [JsonPropertyName("install")] public GogScriptInstall? Install { get; init; }
     }
 
@@ -694,5 +955,12 @@ internal static class GogSupportLayout
         [JsonPropertyName("path")] public string? Path { get; init; }
         [JsonPropertyName("type")] public string? Type { get; init; }
         [JsonPropertyName("overwrite")] public JsonElement? Overwrite { get; init; }
+        [JsonPropertyName("filename")] public string? Filename { get; init; }
+        [JsonPropertyName("section")] public string? Section { get; init; }
+        [JsonPropertyName("keyName")] public string? KeyName { get; init; }
+        [JsonPropertyName("key")] public string? Key { get; init; }
+        [JsonPropertyName("keyValue")] public string? KeyValue { get; init; }
+        [JsonPropertyName("value")] public string? Value { get; init; }
+        [JsonPropertyName("utf8")] public JsonElement? Utf8 { get; init; }
     }
 }

@@ -33,6 +33,7 @@ await DlcProbes.RunAsync();
 await DepotOverlayProbes.RunAsync();
 await InstallerCacheProbes.RunAsync();
 await InstallerLifecycleProbes.RunAsync();
+await GogSupportLayoutProbes.RunAsync();
 await ApiFailureProbes.RunAsync();
 await LinkProbes.RunAsync();
 await InstallerIdentityProbes.RunAsync();

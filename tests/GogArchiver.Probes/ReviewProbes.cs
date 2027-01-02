@@ -256,7 +256,8 @@ public static class ReviewProbes
             (await aggregate.VerifyAsync(options.OutputRoot)).Single().Problems.Any(p => p.Problem.Contains("size")));
 
         backup.Platforms[GamePlatform.Windows] = backup.Platforms[GamePlatform.Windows] with
-        { BuildId = "installer-de-1-20", Language = "de", ArchiveSize = new FileInfo(Path.Combine(path, "game.zip")).Length };
+        { BuildId = "installer-de-1-20", Language = "de", ContentRevision = PlatformBackup.CurrentContentRevision,
+            ArchiveSize = new FileInfo(Path.Combine(path, "game.zip")).Length };
         await backup.SaveAsync(path);
         var installerLibrary = new ArchiveLibrary { Games = [new(new("gog", "1"), "Game", "game")
         { Versions = new() { [GameOs.Windows] = new("installer-en-1-10") { BuildVariesByLanguage = true, Architecture = "" } } }] };

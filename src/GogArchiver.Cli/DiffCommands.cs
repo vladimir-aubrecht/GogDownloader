@@ -70,8 +70,8 @@ public static class DiffCommands
                     $"GOG has {Describe(installer.Version, installer.BuildId)}", size));
             else if (!backup.ContainsDlcs(game.DlcsFor(platform).Select(d => d.ProductId)))
                 rows.Add(new Row(State.Outdated, game, "owned DLC missing from the backup", size));
-            else if (backup.RequiresContentRefresh(platform))
-                rows.Add(new Row(State.Outdated, game, "backup predates DLC/installer content validation", size));
+            else if (backup.RequiresContentRefresh(platform, directory))
+                rows.Add(new Row(State.Outdated, game, "backup predates content revision 3 layout validation", size));
             else
                 rows.Add(new Row(State.Current, game, backup.ArchiveName, size));
         }

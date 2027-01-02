@@ -33,7 +33,10 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
 {
     private readonly RateLimiter _limiter = limiter ?? new(0);
 
-    /// <summary>Inno Setup puts the game under `app`; the rest is installer bookkeeping.</summary>
+    /// <summary>
+    /// Classic Inno Setup installers put the game under `app`. Galaxy-format installers
+    /// reassemble game files at the scratch root and may still create `app/` for icons.
+    /// </summary>
     private const string GameDirectory = "app";
 
     public static bool IsAvailable => Which("innoextract") is not null;
@@ -63,7 +66,8 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
 
         var setup = await DownloadAsync(installer, installerDirectory, progress, ct);
         progress?.Report(new DownloadProgress("extract", 0, 0, 0, 1));
-        await ExtractAsync(setup, staging, scratch, ct);
+        var language = string.IsNullOrWhiteSpace(installer.Language) ? "en" : installer.Language;
+        await ExtractAsync(setup, staging, scratch, ct, language);
 
         // The zip is made of whatever is in staging, so the installer must not be in it.
         Directory.Delete(installerDirectory, recursive: true);
@@ -148,13 +152,16 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
 
     /// <summary>
     /// `-g` pulls in the GOG `.bin` slices, `-m` leaves out Inno's temporary files, `-s` keeps it
-    /// quiet. Everything lands under `app`, which is then lifted to the root of the archive.
+    /// quiet. Classic installers land under `app`; Galaxy-format installers reassemble game files
+    /// at the scratch root. Both trees are merged into staging, and installer bookkeeping plus
+    /// innoextract user-folder trees stay out of the archive.
     ///
     /// The scratch directory is the caller's to name, and it must be *short*: innoextract is not
     /// long-path aware, so every path it creates under scratch counts against Windows MAX_PATH,
     /// and old bundles nest directories deep enough to blow through it.
     /// </summary>
-    internal static async Task ExtractAsync(string setup, string staging, string scratch, CancellationToken ct)
+    internal static async Task ExtractAsync(
+        string setup, string staging, string scratch, CancellationToken ct, string language = "en")
     {
         ct.ThrowIfCancellationRequested();
         if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
@@ -205,23 +212,64 @@ public sealed class InnoSetupExtractor(GogApiClient api, HttpClient cdn, RateLim
             throw new InnoExtractFailedException($"innoextract failed ({process.ExitCode}): {(await stderr).Trim()}");
         }
 
-        var app = Path.Combine(scratch, GameDirectory);
-        var root = Directory.Exists(app) ? app : scratch;
+        var app = FindChildDirectory(scratch, GameDirectory);
+        var supportDirectories = new List<string>();
+        if (FindChildDirectory(scratch, "__support") is { } rootSupport) supportDirectories.Add(rootSupport);
+        if (app is not null && FindChildDirectory(app, "__support") is { } appSupport) supportDirectories.Add(appSupport);
 
         // A previous run may have finished extraction and stopped during zipping. Publish a
         // complete fresh tree instead of merging it with that staging or colliding with its
         // directories. Keep the previous staging untouched until extraction has succeeded.
         if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
         Directory.CreateDirectory(staging);
-        foreach (var source in Directory.EnumerateFileSystemEntries(root))
-        {
-            ct.ThrowIfCancellationRequested();
-            var destination = Path.Combine(staging, Path.GetFileName(source));
-            if (Directory.Exists(source)) Directory.Move(source, destination);
-            else File.Move(source, destination, overwrite: true);
-        }
+
+        // Galaxy-format Inno installers reassemble game files directly in `scratch/` while still
+        // creating `scratch/app/` for icons or empty directories; classic installers put the game
+        // in `scratch/app/`. Merge both into `staging/`, exclude installer bookkeeping, then apply
+        // GOG's `goggame-*.script` instructions (and `__support/app` fallback), keyed by product id.
+        GogSupportLayout.MergeDirectoryIntoStaging(
+            scratch, staging, overwrite: true, IsScratchInstallerContainer, ct);
+        if (app is not null)
+            GogSupportLayout.MergeDirectoryIntoStaging(
+                app, staging, overwrite: false, IsAppInstallerContainer, ct);
+
+        await GogSupportLayout.ApplyInnoSupportAsync(staging, supportDirectories, language, ct);
 
         Directory.Delete(scratch, recursive: true);
+    }
+
+    private static bool IsScratchInstallerContainer(string name) =>
+        name.Equals(GameDirectory, StringComparison.OrdinalIgnoreCase)
+        || IsInstallerBookkeeping(name)
+        || IsInnoUserFolder(name);
+
+    private static bool IsAppInstallerContainer(string name) =>
+        IsInstallerBookkeeping(name) || IsInnoUserFolder(name);
+
+    private static bool IsInstallerBookkeeping(string name) =>
+        name.Equals("__support", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("__redist", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("commonappdata", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("tmp", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// innoextract writes Inno constants as folders such as `userdocs`. Those trees are
+    /// installer leftovers, not portable game content, and GOG scripts that target
+    /// `{userdocs}` / `{userappdata}` / `{localappdata}` are outside `{app}`.
+    /// </summary>
+    private static bool IsInnoUserFolder(string name) =>
+        name.Equals("userdocs", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("userappdata", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("localappdata", StringComparison.OrdinalIgnoreCase);
+
+    private static string? FindChildDirectory(string parent, string name)
+    {
+        var exact = Path.Combine(parent, name);
+        if (Directory.Exists(exact)) return exact;
+        foreach (var dir in Directory.EnumerateDirectories(parent))
+            if (string.Equals(Path.GetFileName(dir), name, StringComparison.OrdinalIgnoreCase))
+                return dir;
+        return null;
     }
 
     /// <summary>

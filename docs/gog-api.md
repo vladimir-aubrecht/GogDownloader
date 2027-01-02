@@ -264,6 +264,10 @@ again) has `depot.items[]`, each with a `type`:
 
 `flags` may contain `support` (the file belongs in `gog-support`, not in the game) and
 `executable`. Paths in `path` use `\` as the separator and must be translated on Linux.
+Galaxy still ships those support files beside the game; `goggame-{id}.script` then copies
+`{app}`-targeted `supportData`, creates `{app}` `savePath` directories, and may run `setIni`
+on files already under `{app}`. Portable backups apply those `{app}` actions and leave
+`{userdocs}` / AppData targets in `gog-support/`.
 
 A chunk has `compressedMd5`, `md5`, `size` and `compressedSize`. A file's identity is `md5`,
 or `chunks[0].md5` when that is missing (which only holds for single-chunk files).
@@ -380,4 +384,6 @@ v2 `flags` contains `executable`, and v1 file records use the `executable` boole
 in the cached gogdl `objects/v1.py`). These flags map to 0755 for executable files and 0644
 for ordinary files. Explicit installer modes are retained, including directory modes and
 permissions of dereferenced targets. Staging-host permissions do not determine the archive's modes.
-Older Linux/macOS backups need one rebuild; Windows retains the revision-1 refresh rules.
+Older Linux/macOS backups need one rebuild. Content revision 3 materializes GOG Windows
+support files and fixes Inno Setup extraction layout; older affected Windows backups rebuild
+once even when the build id is unchanged.
